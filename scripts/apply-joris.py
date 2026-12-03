@@ -10,6 +10,7 @@ NOVEMBER_BUUN = "1e50db7be8e87d80d660f6ea18e01f2a599ffcba"
 BASELINE_BUUN = "e87f2da550c30e882b9711f75b4c6c6ef6094f42"
 TURBO3_PATCH = "0001-turbo3-hard-native-compressed-KV-flash-attention-til.patch"
 DP4A_PATCH = "0002-ptq1-Pascal-DP4A-matmul-kernels-and-quantize-fusion-.patch"
+GDN_PATCH = "0003-gdn-chunk-staged-gated-delta-net-kernel-for-pre-tens.patch"
 
 
 def november_turbo3_patch(patch):
@@ -61,6 +62,38 @@ def november_dp4a_patch(patch):
     return patch.replace(old, new, 1)
 
 
+def november_gdn_patch(patch):
+    # Buun's new row-stride argument is used only for the indexed-state
+    # fallback. The Pascal staged and chunked guards still exclude input_rows.
+    hunk_context = (
+        (
+            "         const int32_t * input_rows = nullptr) {\n"
+            "-    //TODO: Add chunked kernel for even faster pre-fill\n",
+            "         const int32_t * input_rows = nullptr, int64_t state_row_stride = 0) {\n"
+            "-    //TODO: Add chunked kernel for even faster pre-fill\n",
+        ),
+        (
+            "+#endif\n"
+            "         switch (S_v) {\n"
+            "             case 16:\n"
+            "                 ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, sum_eps_t>, launch_params,\n",
+            "+#endif\n"
+            "         // input_rows (the skipped GET_ROWS source, or the narrow 3-node match) reads the state\n"
+            "         // through the cache rows for any S_v / keep_rs; everything else uses the plain form\n"
+            " #define GDN_LAUNCH(SV_) \\\n",
+        ),
+        (
+            "             if (hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;\n",
+            "             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;\n",
+        ),
+    )
+    for old, new in hunk_context:
+        if patch.count(old) != 1:
+            raise ValueError(f"Unexpected original GDN context: {old.splitlines()[0]}")
+        patch = patch.replace(old, new, 1)
+    return patch
+
+
 def apply_patches(source, patch_dir):
     git = ["git", "-C", str(source)]
     revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
@@ -71,7 +104,11 @@ def apply_patches(source, patch_dir):
     if len(patches) != 5 or patches[0].name != TURBO3_PATCH:
         raise ValueError("Unexpected Joris patch series")
 
-    adaptations = {TURBO3_PATCH: november_turbo3_patch, DP4A_PATCH: november_dp4a_patch}
+    adaptations = {
+        TURBO3_PATCH: november_turbo3_patch,
+        DP4A_PATCH: november_dp4a_patch,
+        GDN_PATCH: november_gdn_patch,
+    }
     with tempfile.TemporaryDirectory() as work:
         for patch in patches:
             patch_path = patch.resolve()
