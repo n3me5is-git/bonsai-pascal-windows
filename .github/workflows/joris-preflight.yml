@@ -120,3 +120,29 @@ jobs:
           cmake -S engine -B validation -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=ON
           cmake --build validation --target test-arg-parser test-server-resume-store test-server-prompt-cache --parallel 3
           ctest --test-dir validation --output-on-failure -R '^(test-arg-parser|test-server-resume-store|test-server-prompt-cache)$'
+  verify_msvc_resume:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch and patch the current Buun source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init engine
+          git -C engine config core.autocrlf false
+          git -C engine fetch --depth 1 https://github.com/spiritbuun/buun-llama-cpp.git 1e50db7be8e87d80d660f6ea18e01f2a599ffcba
+          git -C engine checkout --detach FETCH_HEAD
+          git init patches
+          git -C patches config core.autocrlf false
+          git -C patches fetch --depth 1 https://github.com/joris-sta/llama-cpp-pascal.git 2c106ec878efa05c086b2309515c7ac2190df2bb
+          git -C patches checkout --detach FETCH_HEAD
+          python scripts/apply-joris.py engine patches/patches
+      - name: Compile the Windows resume translation unit with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_ROOT=%%I"
+          if not defined VS_ROOT exit /b 1
+          call "%VS_ROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          cmake -S engine -B validation -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=OFF || exit /b 1
+          cmake --build validation --target tools/server/CMakeFiles/server-context.dir/server-resume-store.cpp.obj --parallel 2 || exit /b 1
