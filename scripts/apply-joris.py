@@ -86,6 +86,14 @@ def november_gdn_patch(patch):
             "             if (hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;\n",
             "             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;\n",
         ),
+        (
+            "     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  false, false, 2048));\n"
+            " \n"
+            "     // q8_0 KV cases with long context (decode and prompt)\n",
+            "     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));\n"
+            " \n"
+            "     // q8_0 KV cases with long context (decode and prompt)\n",
+        ),
     )
     for old, new in hunk_context:
         if patch.count(old) != 1:
