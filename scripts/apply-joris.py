@@ -11,6 +11,7 @@ BASELINE_BUUN = "e87f2da550c30e882b9711f75b4c6c6ef6094f42"
 TURBO3_PATCH = "0001-turbo3-hard-native-compressed-KV-flash-attention-til.patch"
 DP4A_PATCH = "0002-ptq1-Pascal-DP4A-matmul-kernels-and-quantize-fusion-.patch"
 GDN_PATCH = "0003-gdn-chunk-staged-gated-delta-net-kernel-for-pre-tens.patch"
+KV_PATCH = "0004-kv-per-layer-q8_0-cache-pinning-kv-q8-layers-on-the-.patch"
 
 
 def november_turbo3_patch(patch):
@@ -102,6 +103,26 @@ def november_gdn_patch(patch):
     return patch
 
 
+def november_kv_patch(patch):
+    # Keep upstream's separate persistence switches and NextN KV constructor,
+    # adding the per-layer Q8 and budget parameters around them.
+    hunk_context = (
+        ("     add_opt(common_arg(\n         {\"--cache-receipt\"},\n         \"attach a cache receipt (keyed chained block-hash divergence hint) to responses (default: disabled)\",\n",
+         "     add_opt(common_arg(\n         {\"--resume-no-host-cache\"},\n         \"--resume for the slots only: the conversations held in the host prompt cache are neither saved nor restored, \"\n"),
+        ("     std::string hostname      = \"127.0.0.1\";\n",
+         "     std::string public_path   = \"\";                                                                         // NOLINT\n"),
+        ("     std::string media_path; // path to directory for loading media files\n \n     // Cache receipt: untrusted divergence-location hint\n",
+         "     bool        resume_no_host_cache = false; // save and restore the slots only, not the host prompt cache\n     std::string media_path; // path to directory for loading media files\n \n"),
+        ("+        /*.kv_q8_layers =*/ params.kv_q8_layers,\n     };\n \n     switch (arch) {\n",
+         "+        /*.kv_q8_layers =*/ params.kv_q8_layers,\n     };\n \n     // MTP draft context whose NextN block attends densely: plain attention cache over the nextn layer(s) only\n"),
+    )
+    for old, new in hunk_context:
+        if patch.count(old) != 1:
+            raise ValueError(f"Unexpected original KV context: {old.splitlines()[0]}")
+        patch = patch.replace(old, new, 1)
+    return patch
+
+
 def apply_patches(source, patch_dir):
     git = ["git", "-C", str(source)]
     revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
@@ -116,6 +137,7 @@ def apply_patches(source, patch_dir):
         TURBO3_PATCH: november_turbo3_patch,
         DP4A_PATCH: november_dp4a_patch,
         GDN_PATCH: november_gdn_patch,
+        KV_PATCH: november_kv_patch,
     }
     with tempfile.TemporaryDirectory() as work:
         for patch in patches:
