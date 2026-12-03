@@ -61,3 +61,35 @@ jobs:
           if not best or best[0][0] < len(preimages) - 1 or result.returncode:
               raise SystemExit('No matching and fully applicable public base was found.')
           PY
+  check_recent_engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: spiritbuun/buun-llama-cpp
+            ref: 1e50db7be8e87d80d660f6ea18e01f2a599ffcba
+          - repo: PrismML-Eng/llama.cpp
+            ref: 9470eb93d407b2f6457b18b5910e84c95a0bb041
+    env:
+      ENGINE_REPO: ${{ matrix.repo }}
+      ENGINE_REV: ${{ matrix.ref }}
+    steps:
+      - name: Identify conflicts with the original Joris series
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q patches
+          git -C patches fetch --depth 1 https://github.com/joris-sta/llama-cpp-pascal.git 2c106ec878efa05c086b2309515c7ac2190df2bb
+          git -C patches checkout -q --detach FETCH_HEAD
+          git init -q engine
+          git -C engine fetch --depth 1 "https://github.com/$ENGINE_REPO.git" "$ENGINE_REV"
+          git -C engine checkout -q --detach FETCH_HEAD
+          for patch in "$PWD"/patches/patches/*.patch; do
+            if ! git -C engine apply --index "$patch"; then
+              echo "First conflict at $(basename "$patch") on $ENGINE_REPO @ $ENGINE_REV"
+              exit 1
+            fi
+          done
+          echo "All five Joris patches apply to $ENGINE_REPO @ $ENGINE_REV"
