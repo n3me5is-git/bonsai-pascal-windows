@@ -112,6 +112,8 @@ def november_kv_patch(patch):
          "     add_opt(common_arg(\n         {\"--resume-no-host-cache\"},\n         \"--resume for the slots only: the conversations held in the host prompt cache are neither saved nor restored, \"\n"),
         ("     std::string hostname      = \"127.0.0.1\";\n",
          "     std::string public_path   = \"\";                                                                         // NOLINT\n"),
+        ("     std::string slot_save_path;\n     bool        resume = false; // save the slots' conversations at shutdown and sleep, restore them at startup and wake\n",
+         "     int32_t cache_disk_limit_mib = 0;\n     bool        resume = false; // save the slots' conversations at shutdown and sleep, restore them at startup and wake\n"),
         ("     std::string media_path; // path to directory for loading media files\n \n     // Cache receipt: untrusted divergence-location hint\n",
          "     bool        resume_no_host_cache = false; // save and restore the slots only, not the host prompt cache\n     std::string media_path; // path to directory for loading media files\n \n"),
         ("+        /*.kv_q8_layers =*/ params.kv_q8_layers,\n     };\n \n     switch (arch) {\n",
