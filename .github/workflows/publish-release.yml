@@ -1,0 +1,123 @@
+name: Publish Pascal GitHub Releases
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-release.yml]
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: "Unified build run ID. Leave blank for the two reference builds."
+        required: false
+        type: string
+  workflow_run:
+    workflows: ["Build unified Pascal preview for Windows"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-pascal-releases
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ github.event.workflow_run.id || inputs.build_run }}
+      TOOLING_REV: 612e26ca319a373ca489358f8686156fcb939ced
+    steps:
+      - name: Publish verified Windows archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          work="$(mktemp -d)"
+          mkdir -p "$work/assets"
+
+          if [[ -z "$BUILD_RUN" ]]; then
+            run=47199751656
+            tag=pascal-reference-v0.1.0
+            title='Pascal Windows reference builds'
+            names=(bonsai2-9b-artyom-win-x64-cuda124-sm61 bonsai2-27b-killy-win-x64-cuda124-sm61)
+            head=5773d32d59ea3c6b50e2b376c1ba0946d41a1fd0
+          else
+            [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+            run="$BUILD_RUN"
+            tag="pascal-preview-$run"
+            title="Unified Pascal Windows preview ($run)"
+            names=(bonsai-pascal-unified-preview-win-x64-cuda124-sm61)
+            metadata="$(gh api "repos/$repo/actions/runs/$run")"
+            head="$(jq -er --arg repo "$repo" '. | select(
+                .conclusion == "success" and .head_branch == "main" and
+                .head_repository.full_name == $repo and
+                .path == ".github/workflows/build-joris.yml" and
+                (.event == "push" or .event == "workflow_dispatch")
+              ) | .head_sha' <<<"$metadata")"
+            gh api "repos/$repo/contents/scripts/port-pascal.py?ref=$head" --jq .content | base64 --decode > "$work/overlay"
+            if ! grep -Fq 'devices[ggml_cuda_get_device()].cc != 610' "$work/overlay"; then
+              echo "Skipping a build that predates the corrected SM 6.1 dispatch."
+              exit 0
+            fi
+          fi
+
+          existing="$(gh release view "$tag" --repo "$repo" --json isDraft,url 2>/dev/null || true)"
+          if [[ -n "$existing" && "$(jq -r .isDraft <<<"$existing")" == false ]]; then
+            jq -r .url <<<"$existing"
+            exit 0
+          fi
+
+          artifacts="$(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100")"
+          for name in "${names[@]}"; do
+            artifact="$(jq -ce --arg name "$name" \
+              '[.artifacts[] | select(.name == $name and (.expired | not))] | select(length == 1) | .[0]' <<<"$artifacts")"
+            id="$(jq -er .id <<<"$artifact")"
+            digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$artifact")"
+            archive="$work/assets/$name.zip"
+            gh api "repos/$repo/actions/artifacts/$id/zip" > "$archive"
+            printf '%s  %s\n' "${digest#sha256:}" "$archive" | sha256sum --check
+          done
+
+          if [[ -n "$BUILD_RUN" ]]; then
+            mkdir "$work/package"
+            archive="$work/assets/${names[0]}.zip"
+            unzip -q "$archive" -d "$work/package"
+            for script in start-joris.ps1 measure-prefix.ps1; do
+              gh api "repos/$repo/contents/scripts/$script?ref=$TOOLING_REV" --jq .content \
+                | base64 --decode > "$work/package/$script"
+            done
+            printf '\nPowerShell tooling: %s\n' "$TOOLING_REV" >> "$work/package/BUILD.txt"
+            (
+              cd "$work/package"
+              find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%P\0' | sort -z \
+                | xargs -0 sha256sum > SHA256SUMS.txt
+              zip -q -1 -r "$work/unified.zip" .
+            )
+            mv "$work/unified.zip" "$archive"
+          fi
+          (cd "$work/assets" && sha256sum ./*.zip > SHA256SUMS.txt)
+
+          {
+            printf 'Windows x64, CUDA 12.4.1, native Pascal sm_61.\n\n'
+            if [[ -z "$BUILD_RUN" ]]; then
+              printf 'Two separate reference binaries for Bonsai 2 PQ2_0. Use the ArtyomITA package with the 9B and the Killy package with the 27B and its matching drafter.\n\n'
+            else
+              printf 'One server executable with runtime switches in start-joris.ps1. Includes a warm/cold prefix benchmark. The primary test target is Bonsai 2.5 27B PTQ1_0 at 32K with Vision.\n\n'
+              printf '[Runtime options](https://github.com/%s/blob/%s/docs/runtime-switches.md)\n\n' "$repo" "$TOOLING_REV"
+            fi
+            printf 'Build and native code were verified on GitHub Actions. Pascal inference and performance await a GPU test. Model weights are downloaded separately.\n\n'
+            printf '[Build run](https://github.com/%s/actions/runs/%s)\n' "$repo" "$run"
+          } > "$work/notes.md"
+
+          if [[ -z "$existing" ]]; then
+            gh release create "$tag" --repo "$repo" --target "$head" --title "$title" \
+              --notes-file "$work/notes.md" --draft --prerelease
+          fi
+          gh release upload "$tag" "$work/assets/"* --repo "$repo" --clobber
+          gh release edit "$tag" --repo "$repo" --draft=false
+          gh release view "$tag" --repo "$repo" --json url,assets
