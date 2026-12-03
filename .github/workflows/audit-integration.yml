@@ -1,0 +1,43 @@
+name: Audit patch integration on the Joris base
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/audit-integration.yml
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Materialize the Joris source and test the other patch stacks independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$2" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+          }
+          fetch source https://github.com/spiritbuun/buun-llama-cpp.git e87f2da550c30e882b9711f75b4c6c6ef6094f42
+          fetch joris https://github.com/joris-sta/llama-cpp-pascal.git 2c106ec878efa05c086b2309515c7ac2190df2bb
+          fetch artyom https://github.com/ArtyomITA/bonsai2-ternary-pascal.git 864a765a5a81148b28c80a66b513bf13dc1d5866
+          fetch killy https://github.com/killy-netsphere/bonsai2-1080ti.git ec4f82227a19ca64cb71c299146a16a1448ae41d
+          for patch in "$PWD"/joris/patches/*.patch; do
+            git -C source apply --index "$patch"
+          done
+          git -C source diff --cached --name-only | sort -u > joris-files.txt
+          for patch in "$PWD"/artyom/patches/0001-sm61-pq2_0-mtp-decode.patch "$PWD"/killy/bonsai2-pascal.patch; do
+            {
+              echo "### $(basename "$patch")"
+              echo 'Overlapping paths:'
+              git -C source apply --numstat "$patch" | cut -f3 | sort -u | comm -12 joris-files.txt -
+              echo 'Applicability to the Joris tree:'
+              if git -C source apply --check "$patch"; then
+                echo 'Clean application. Compilation and semantic checks still required.'
+              else
+                echo 'Manual port needed. Patch not applied.'
+              fi
+              echo
+            } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
