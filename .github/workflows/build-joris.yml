@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - scripts/port-pascal.py
+      - scripts/apply-joris.py
       - .github/workflows/build-joris.yml
     branches-ignore:
       - 'work/**'
@@ -21,7 +22,7 @@ jobs:
       matrix:
         include:
           - name: bonsai-pascal-unified-preview
-            source: e87f2da550c30e882b9711f75b4c6c6ef6094f42
+            source: 1e50db7be8e87d80d660f6ea18e01f2a599ffcba
     env:
       BUILD_PROFILE: ${{ matrix.name }}
       SOURCE_REV: ${{ matrix.source }}
@@ -44,9 +45,7 @@ jobs:
           git -C patches config core.autocrlf false
           git -C patches fetch --depth 1 https://github.com/joris-sta/llama-cpp-pascal.git $env:PATCH_REV
           git -C patches checkout --detach FETCH_HEAD
-          foreach ($patch in (Get-ChildItem patches/patches/*.patch | Sort-Object Name)) {
-            git -C source apply --index $patch.FullName
-          }
+          python scripts/apply-joris.py source patches/patches
 
       - name: Apply the guarded Pascal ports
         run: |

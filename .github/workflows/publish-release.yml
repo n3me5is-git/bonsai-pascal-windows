@@ -30,7 +30,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       BUILD_RUN: ${{ github.event.workflow_run.id || inputs.build_run }}
-      TOOLING_REV: 612e26ca319a373ca489358f8686156fcb939ced
     steps:
       - name: Publish verified Windows archives
         shell: bash
@@ -88,10 +87,12 @@ jobs:
             archive="$work/assets/${names[0]}.zip"
             unzip -q "$archive" -d "$work/package"
             for script in start-joris.ps1 measure-prefix.ps1; do
-              gh api "repos/$repo/contents/scripts/$script?ref=$TOOLING_REV" --jq .content \
-                | base64 --decode > "$work/package/$script"
+              [[ -f "$work/package/$script" ]] || {
+                echo "Missing the version-matched Windows tooling: $script"
+                exit 1
+              }
             done
-            printf '\nPowerShell tooling: %s\n' "$TOOLING_REV" >> "$work/package/BUILD.txt"
+            printf '\nPowerShell tooling: %s\n' "$head" >> "$work/package/BUILD.txt"
             (
               cd "$work/package"
               find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%P\0' | sort -z \
@@ -108,7 +109,7 @@ jobs:
               printf 'Two separate reference binaries for Bonsai 2 PQ2_0. Use the ArtyomITA package with the 9B and the Killy package with the 27B and its matching drafter.\n\n'
             else
               printf 'One server executable with runtime switches in start-joris.ps1. Includes a warm/cold prefix benchmark. The primary test target is Bonsai 2.5 27B PTQ1_0 at 32K with Vision.\n\n'
-              printf '[Runtime options](https://github.com/%s/blob/%s/docs/runtime-switches.md)\n\n' "$repo" "$TOOLING_REV"
+              printf '[Runtime options](https://github.com/%s/blob/%s/docs/runtime-switches.md)\n\n' "$repo" "$head"
             fi
             printf 'Build and native code were verified on GitHub Actions. Pascal inference and performance await a GPU test. Model weights are downloaded separately.\n\n'
             printf '[Build run](https://github.com/%s/actions/runs/%s)\n' "$repo" "$run"

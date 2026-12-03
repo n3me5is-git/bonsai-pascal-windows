@@ -119,6 +119,32 @@ def patch_cuda_dispatch(cuda):
     rewrite(source, original, dispatch)
 
 
+def patch_decode_graphs(cuda):
+    source = cuda / "ggml-cuda.cu"
+    signature = "static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_tokens) {"
+    if signature not in source.read_text(encoding="utf-8"):
+        signature = "static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {"
+    rewrite(source, signature, signature + """
+    // ArtyomITA's small-batch capture policy, as a separate Pascal mode.
+    static const bool decode_only = [] {
+        const char * flag = std::getenv("GGML_CUDA_PASCAL_DECODE_GRAPHS");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const bool require_narrow = decode_only &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 610;
+""")
+    anchor = """        if (node->op == GGML_OP_MUL_MAT_ID) {
+            // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs"""
+    gate = """        if (require_narrow && node->op == GGML_OP_MUL_MAT &&
+                node->src[0] && node->src[1] && ggml_is_quantized(node->src[0]->type) &&
+                node->src[1]->ne[1] > 8) {
+            return false;
+        }
+
+"""
+    rewrite(source, anchor, gate + anchor)
+
+
 def patch_concat(cuda):
     # Buun already has a tiled prefix transpose. Killy's narrow concat
     # optimization uses this shape. Reuse the resident kernel and make its
@@ -168,6 +194,7 @@ def main():
         source = file.read_text(encoding="utf-8")
         file.write_text("#include <cstdlib>\n#include <cstring>\n" + source, encoding="utf-8", newline="\n")
     patch_cuda_dispatch(cuda)
+    patch_decode_graphs(cuda)
     patch_concat(cuda)
     patch_humming_build(cuda)
 

@@ -14,7 +14,7 @@ param(
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(-1, 65536)][int]$CheckpointMaxMiB,
     [ValidatePattern('\A\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*\z')][string]$Q8Layers,
-    [ValidateSet('auto','off','force')][string]$CudaGraphs = 'auto',
+    [ValidateSet('auto','off','decode','force')][string]$CudaGraphs = 'auto',
     [switch]$FastCopy,
     [switch]$DisableConcatTile,
     [switch]$AllowExperimentalCombination,
@@ -60,7 +60,8 @@ $environment = @{
     GGML_CUDA_PTQ1_PASCAL_MULTI = $(if ($DecodeMulti) { 'on' } else { 'off' })
     GGML_CUDA_GDN_PASCAL = $Recurrent
     GGML_CUDA_GDN_PASCAL_CHUNK = $GdnChunk
-    GGML_CUDA_FORCE_GRAPHS = $(if ($CudaGraphs -eq 'force') { '1' } else { [NullString]::Value })
+    GGML_CUDA_FORCE_GRAPHS = $(if ($CudaGraphs -in 'decode','force') { '1' } else { [NullString]::Value })
+    GGML_CUDA_PASCAL_DECODE_GRAPHS = $(if ($CudaGraphs -eq 'decode') { '1' } else { [NullString]::Value })
     GGML_CUDA_DISABLE_GRAPHS = $(if ($CudaGraphs -eq 'off') { '1' } else { [NullString]::Value })
     GGML_CUDA_PASCAL_FAST_CPY = [string][int]$FastCopy.IsPresent
     GGML_CUDA_PASCAL_CONCAT_TILE = [string][int](-not $DisableConcatTile.IsPresent)

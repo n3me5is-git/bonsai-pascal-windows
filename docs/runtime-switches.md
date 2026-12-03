@@ -13,7 +13,7 @@ Use [the PowerShell launcher](../scripts/start-joris.ps1) with the same `llama-s
 | `-HostCacheMiB N` | Explicit host prompt-cache budget. Zero disables it. |
 | `-CheckpointMaxMiB N` | Joris's separate automatic context checkpoint capture limit. Zero disables capture and minus one inherits the host-cache setting. |
 | `-Q8Layers '3,7,11'` | Joris's per-layer K/V pinning at Q8_0. Only use confirmed zero-based full-attention layers with a fixed base cache format. The engine validates the indices and rejects dynamic VBR. |
-| `-CudaGraphs auto/off/force` | Use the engine default, disable capture explicitly, or opt into capture on Pascal. Force can also affect compatible prefill shapes. |
+| `-CudaGraphs auto/off/decode/force` | Use the engine default, disable capture, restrict Pascal capture to small quantized batches, or allow the engine's full capture policy. Decode excludes graphs containing a quantized matmul with more than eight activation columns. |
 | `-FastCopy` | Opt into the port of ArtyomITA's single-copy Pascal F32 kernel. |
 | `-DisableConcatTile` | Disable the Buun tiled prefix transpose in Pascal dispatch. Useful for measuring the operation targeted by Killy. |
 
