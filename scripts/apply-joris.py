@@ -46,6 +46,18 @@ def november_dp4a_patch(patch):
     new = "     ggml_moe_cpu_share_args share;\n };\n \n" + include
     if patch.count(old) != 1:
         raise ValueError("Unexpected original DP4A include context")
+    patch = patch.replace(old, new, 1)
+
+    # The dense Pascal path owns its activation format. Keep it before
+    # Buun's shared Q8 cache. MoE and the other fallback paths still use it.
+    pool = "     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);\n"
+    old = "+#endif\n" + pool + " #if !defined(GGML_USE_HIP)\n     if (fp8_marker) {\n"
+    new = (
+        "+#endif\n" + pool + " \n"
+        + "     // Shared-quantize cache: reuse an earlier quantization when the same src1 tensor is\n"
+    )
+    if patch.count(old) != 1:
+        raise ValueError("Unexpected original DP4A dispatch context")
     return patch.replace(old, new, 1)
 
 
