@@ -12,6 +12,7 @@ TURBO3_PATCH = "0001-turbo3-hard-native-compressed-KV-flash-attention-til.patch"
 DP4A_PATCH = "0002-ptq1-Pascal-DP4A-matmul-kernels-and-quantize-fusion-.patch"
 GDN_PATCH = "0003-gdn-chunk-staged-gated-delta-net-kernel-for-pre-tens.patch"
 KV_PATCH = "0004-kv-per-layer-q8_0-cache-pinning-kv-q8-layers-on-the-.patch"
+RETENTION_PATCH = "0005-server-retention-memory-budgets-checkpoint-anchor-au.patch"
 
 
 def november_turbo3_patch(patch):
@@ -123,6 +124,28 @@ def november_kv_patch(patch):
     return patch
 
 
+def november_retention_patch(patch):
+    # Preserve the UTF-8 paths, platform-safe free-space helper and writer
+    # lock on newer Buun. The separate metadata probe already measures Vision.
+    hunk_context = (
+        ("                  params_base.resume_path.empty() ? fs_get_cache_directory() : params_base.resume_path, \"resume\", true);\n",
+         "                  params_base.resume_path.empty() ? fs_path_to_utf8(fs_get_cache_directory()) : params_base.resume_path, \"resume\", true);\n"),
+        ("             auto mparams_measure = make_mmproj_params(params_base.mmproj_use_gpu);\n             int64_t t_start = ggml_time_us();\n             auto mmproj_mem = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_measure);\n",
+         "             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;\n             const int64_t t_elapsed = mmproj_usage_t_us;\n             if (!mmproj_mem.empty()) {\n"),
+        ("@@ -646,6 +646,8 @@ void server_resume_store::remove_entry(const std::string &) const {}\n std::set<std::string> server_resume_store::victims(const std::string &, size_t, size_t, const std::set<std::string> &, const std::set<std::string> &) const { return {}; }\n void server_resume_store::prune(const std::string &, size_t, size_t, const std::set<std::string> &, const std::set<std::string> &) const {}\n uint64_t server_resume_store::free_bytes() const { return 0; }\n+void server_resume_store::set_budget(const std::string &, uint64_t) {}\n+bool server_resume_store::make_room(uint64_t, const std::set<std::string> &, const std::set<std::string> &) const { return false; }\n \n std::string server_resume_store::keep_value(const std::string &, const std::string &, std::string &) { return {}; }\n \n",
+         ""),
+        ("@@ -1518,12 +1520,58 @@ void server_resume_store::prune(\n     }\n }\n \n+static uint64_t directory_bytes(const std::string & root) {\n+    std::error_code ec;\n+    uint64_t bytes = 0;\n+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {\n+        // Do not follow symlinks, including a symlink to a regular file outside the cache.\n+        if (fs::is_regular_file(it->symlink_status(ec))) {\n+            const uint64_t size = it->file_size(ec);\n+            if (ec || size > UINT64_MAX - bytes) { return UINT64_MAX; }\n+            bytes += size;\n+        }\n+    }\n+    return ec ? UINT64_MAX : bytes;\n+}\n+\n+void server_resume_store::set_budget(const std::string & root, uint64_t max_bytes) {\n+    budget_root = root.empty() ? dir : root;\n+    budget_bytes = max_bytes;\n+}\n+\n+bool server_resume_store::make_room(uint64_t required, const std::set<std::string> & protected_ids,\n+                                   const std::set<std::string> & preferred_ids) const {\n+    if (!budget_bytes) { return true; }\n+    // An unreadable budget root is not evidence that any entry should be evicted.\n+    if (directory_bytes(budget_root) == UINT64_MAX) { return false; }\n+    const auto fits = [&]() {\n+        const uint64_t used = directory_bytes(budget_root);\n+        return used <= budget_bytes && required <= budget_bytes - used;\n+    };\n+    if (required > budget_bytes) { return false; }\n+    if (fits()) { return true; }\n+    auto entries = list(); // newest first\n+    std::reverse(entries.begin(), entries.end());\n+    std::stable_sort(entries.begin(), entries.end(), [&](const server_resume_entry & a, const server_resume_entry & b) {\n+        return preferred_ids.count(a.id) < preferred_ids.count(b.id);\n+    });\n+    for (const auto & entry : entries) {\n+        if (protected_ids.count(entry.id)) { continue; }\n+        remove_entry(entry.id);\n+        if (fits()) { return true; }\n+    }\n+    return false;\n+}\n+\n uint64_t server_resume_store::free_bytes() const {\n     struct statvfs vfs;\n     if (statvfs(dir.c_str(), &vfs) != 0) {\n         return 0;\n     }\n-    return (uint64_t) vfs.f_bavail * vfs.f_frsize;\n+    const uint64_t available = (uint64_t) vfs.f_bavail * vfs.f_frsize;\n+    if (!budget_bytes) { return available; }\n+    const uint64_t used = directory_bytes(budget_root);\n+    return std::min(available, used >= budget_bytes ? uint64_t(0) : budget_bytes - used);\n }\n \n std::string server_resume_store::keep_value(const std::string & name, const std::string & fresh, std::string & error) {\n",
+         "@@ -1518,8 +1520,54 @@ void server_resume_store::prune(\n     }\n }\n \n+static uint64_t directory_bytes(const std::string & root) {\n+    std::error_code ec;\n+    uint64_t bytes = 0;\n+    for (fs::recursive_directory_iterator it(fs::u8path(root), ec), end; !ec && it != end; it.increment(ec)) {\n+        // Do not follow symlinks, including a symlink to a regular file outside the cache.\n+        if (fs::is_regular_file(it->symlink_status(ec))) {\n+            const uint64_t size = it->file_size(ec);\n+            if (ec || size > UINT64_MAX - bytes) { return UINT64_MAX; }\n+            bytes += size;\n+        }\n+    }\n+    return ec ? UINT64_MAX : bytes;\n+}\n+\n+void server_resume_store::set_budget(const std::string & root, uint64_t max_bytes) {\n+    budget_root = root.empty() ? dir : root;\n+    budget_bytes = max_bytes;\n+}\n+\n+bool server_resume_store::make_room(uint64_t required, const std::set<std::string> & protected_ids,\n+                                   const std::set<std::string> & preferred_ids) const {\n+    if (!budget_bytes) { return true; }\n+    // An unreadable budget root is not evidence that any entry should be evicted.\n+    if (directory_bytes(budget_root) == UINT64_MAX) { return false; }\n+    const auto fits = [&]() {\n+        const uint64_t used = directory_bytes(budget_root);\n+        return used <= budget_bytes && required <= budget_bytes - used;\n+    };\n+    if (required > budget_bytes) { return false; }\n+    if (fits()) { return true; }\n+    auto entries = list(); // newest first\n+    std::reverse(entries.begin(), entries.end());\n+    std::stable_sort(entries.begin(), entries.end(), [&](const server_resume_entry & a, const server_resume_entry & b) {\n+        return preferred_ids.count(a.id) < preferred_ids.count(b.id);\n+    });\n+    for (const auto & entry : entries) {\n+        if (protected_ids.count(entry.id)) { continue; }\n+        remove_entry(entry.id);\n+        if (fits()) { return true; }\n+    }\n+    return false;\n+}\n+\n uint64_t server_resume_store::free_bytes() const {\n-    return free_bytes_at(dir);\n+    const uint64_t available = free_bytes_at(dir);\n+    if (!budget_bytes) { return available; }\n+    const uint64_t used = directory_bytes(budget_root);\n+    return std::min(available, used >= budget_bytes ? uint64_t(0) : budget_bytes - used);\n }\n \n std::string server_resume_store::keep_value(const std::string & name, const std::string & fresh, std::string & error) {\n"),
+        ("@@ -288,6 +292,8 @@ private:\n     std::string dir; // the family namespace\n     int lock_fd = -1;\n     bool durable = true;\n+    std::string budget_root;\n+    uint64_t budget_bytes = 0;\n \n     // imported entry files, by entry id; export_taken() does not look at them\n     struct mounted_entry;\n",
+         "@@ -288,6 +292,8 @@ private:\n \n     std::string dir; // the family namespace\n     bool durable = true;\n+    std::string budget_root;\n+    uint64_t budget_bytes = 0;\n \n     struct writer_lock;\n     std::unique_ptr<writer_lock> lock;\n"),
+    )
+    for old, new in hunk_context:
+        if patch.count(old) != 1:
+            raise ValueError(f"Unexpected original retention context: {old.splitlines()[0]}")
+        patch = patch.replace(old, new, 1)
+    return patch
+
+
 def apply_patches(source, patch_dir):
     git = ["git", "-C", str(source)]
     revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
@@ -138,6 +161,7 @@ def apply_patches(source, patch_dir):
         DP4A_PATCH: november_dp4a_patch,
         GDN_PATCH: november_gdn_patch,
         KV_PATCH: november_kv_patch,
+        RETENTION_PATCH: november_retention_patch,
     }
     with tempfile.TemporaryDirectory() as work:
         for patch in patches:
