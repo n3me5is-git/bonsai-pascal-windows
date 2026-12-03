@@ -9,10 +9,16 @@ param(
     [ValidateSet('auto','off','staged')][string]$Recurrent = 'auto',
     [ValidateSet('q4_0','q8_0','turbo3','f16')][string]$Cache = 'q4_0',
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
+    [switch]$FastCopy,
+    [switch]$DisableConcatTile,
+    [switch]$AllowExperimentalCombination,
     [ValidateRange(1, 65535)][int]$Port = 8080
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Cache -eq 'turbo3' -and $DraftTokens -gt 0 -and -not $AllowExperimentalCombination) {
+    throw 'Turbo3 with MTP is unverified in this build. Test them separately, or opt in with -AllowExperimentalCombination.'
+}
 $serverPath = (Resolve-Path -LiteralPath $Server).ProviderPath
 $modelPath = (Resolve-Path -LiteralPath $Model).ProviderPath
 $arguments = @(
@@ -31,6 +37,8 @@ $environment = @{
     GGML_CUDA_PTQ1_PASCAL_MMQ = $Prefill
     GGML_CUDA_PTQ1_PASCAL_GEMV = $Decode
     GGML_CUDA_GDN_PASCAL = $Recurrent
+    GGML_CUDA_PASCAL_FAST_CPY = [string][int]$FastCopy.IsPresent
+    GGML_CUDA_PASCAL_CONCAT_TILE = [string][int](-not $DisableConcatTile.IsPresent)
 }
 $previous = @{}
 foreach ($name in $environment.Keys) {
@@ -40,7 +48,7 @@ try {
     foreach ($name in $environment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
     }
-    Write-Host "Prefill=$Prefill; Decode=$Decode; Recurrent=$Recurrent; Cache=$Cache; Draft=$DraftTokens; Context=$Context"
+    Write-Host "Prefill=$Prefill; Decode=$Decode; Recurrent=$Recurrent; Cache=$Cache; Draft=$DraftTokens; Context=$Context; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
     & $serverPath @arguments
     if ($LASTEXITCODE -ne 0) { throw "llama-server exited with code $LASTEXITCODE." }
 } finally {
