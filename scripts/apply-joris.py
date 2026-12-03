@@ -9,6 +9,7 @@ import tempfile
 NOVEMBER_BUUN = "1e50db7be8e87d80d660f6ea18e01f2a599ffcba"
 BASELINE_BUUN = "e87f2da550c30e882b9711f75b4c6c6ef6094f42"
 TURBO3_PATCH = "0001-turbo3-hard-native-compressed-KV-flash-attention-til.patch"
+DP4A_PATCH = "0002-ptq1-Pascal-DP4A-matmul-kernels-and-quantize-fusion-.patch"
 
 
 def november_turbo3_patch(patch):
@@ -33,6 +34,21 @@ def november_turbo3_patch(patch):
     return patch.replace(old, new, 1)
 
 
+def november_dp4a_patch(patch):
+    # Buun added routed-expert arguments to the generic fusion struct.
+    # Place the Pascal include after the complete struct as before.
+    include = '+#if !defined(GGML_USE_HIP)\n+#include "mmvq-ptq1-pascal.cuh"\n'
+    old = (
+        "     bool prefetch_weights = false; // immutable dense weights only\n"
+        + " };\n \n"
+        + include
+    )
+    new = "     ggml_moe_cpu_share_args share;\n };\n \n" + include
+    if patch.count(old) != 1:
+        raise ValueError("Unexpected original DP4A include context")
+    return patch.replace(old, new, 1)
+
+
 def apply_patches(source, patch_dir):
     git = ["git", "-C", str(source)]
     revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
@@ -43,12 +59,13 @@ def apply_patches(source, patch_dir):
     if len(patches) != 5 or patches[0].name != TURBO3_PATCH:
         raise ValueError("Unexpected Joris patch series")
 
+    adaptations = {TURBO3_PATCH: november_turbo3_patch, DP4A_PATCH: november_dp4a_patch}
     with tempfile.TemporaryDirectory() as work:
         for patch in patches:
             patch_path = patch.resolve()
-            if revision == NOVEMBER_BUUN and patch.name == TURBO3_PATCH:
+            if revision == NOVEMBER_BUUN and patch.name in adaptations:
                 patch_path = Path(work) / patch.name
-                adapted = november_turbo3_patch(patch.read_text(encoding="utf-8"))
+                adapted = adaptations[patch.name](patch.read_text(encoding="utf-8"))
                 patch_path.write_text(adapted, encoding="utf-8", newline="\n")
             print(f"Applying {patch.name}", flush=True)
             subprocess.run(git + ["apply", "--index", str(patch_path)], check=True)
