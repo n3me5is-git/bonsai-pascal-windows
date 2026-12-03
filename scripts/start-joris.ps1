@@ -13,7 +13,8 @@ param(
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(-1, 65536)][int]$CheckpointMaxMiB,
-    [ValidatePattern('^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*
+    [ValidatePattern('\A\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*\z')][string]$Q8Layers,
+    [switch]$FastCopy,
     [switch]$DisableConcatTile,
     [switch]$AllowExperimentalCombination,
     [ValidateRange(1, 65535)][int]$Port = 8080
