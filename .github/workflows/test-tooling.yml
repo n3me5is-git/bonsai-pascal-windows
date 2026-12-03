@@ -32,13 +32,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $mock = Join-Path $env:RUNNER_TEMP 'mock-server.cmd'
           $model = Join-Path $env:RUNNER_TEMP 'model.gguf'
-          Set-Content -LiteralPath $mock -Value @('@echo off', 'echo %*', 'echo %GGML_CUDA_GDN_PASCAL_CHUNK%', 'echo multi=%GGML_CUDA_PTQ1_PASCAL_MULTI%', 'exit /b 0')
+          Set-Content -LiteralPath $mock -Value @('@echo off', 'echo %*', 'echo %GGML_CUDA_GDN_PASCAL_CHUNK%', 'echo multi=%GGML_CUDA_PTQ1_PASCAL_MULTI%', 'echo graphs=%GGML_CUDA_FORCE_GRAPHS%', 'exit /b 0')
           Set-Content -LiteralPath $model -Value 'fixture'
           $launch = @{ Server = $mock; Model = $model }
-          $original = $env:GGML_CUDA_GDN_PASCAL_CHUNK
-          $output = & ./scripts/start-joris.ps1 @launch -Recurrent staged -GdnChunk 16 -DecodeMulti -HostCacheMiB 512 -CheckpointMaxMiB 128 -Q8Layers '3,7,11'
+          $original = [Environment]::GetEnvironmentVariable('GGML_CUDA_GDN_PASCAL_CHUNK', 'Process')
+          [Environment]::SetEnvironmentVariable('GGML_CUDA_FORCE_GRAPHS', [NullString]::Value, 'Process')
+          $output = & ./scripts/start-joris.ps1 @launch -Recurrent staged -GdnChunk 16 -DecodeMulti -CudaGraphs force -HostCacheMiB 512 -CheckpointMaxMiB 128 -Q8Layers '3,7,11'
           if ($output[0] -notlike '*--cache-ram 512 --checkpoint-max-mib 128 --kv-q8-layers 3,7,11*' -or
-              $output[1] -ne '16' -or $output[2] -ne 'multi=on' -or $env:GGML_CUDA_GDN_PASCAL_CHUNK -ne $original) {
+              $output[1] -ne '16' -or $output[2] -ne 'multi=on' -or $output[3] -ne 'graphs=1' -or
+              [Environment]::GetEnvironmentVariable('GGML_CUDA_GDN_PASCAL_CHUNK', 'Process') -ne $original -or
+              $null -ne [Environment]::GetEnvironmentVariable('GGML_CUDA_FORCE_GRAPHS', 'Process')) {
             throw ('Unexpected launch state: ' + ($output -join ' | '))
           }
           function Check-Conflict([scriptblock]$Command, [string]$Expected) {

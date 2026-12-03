@@ -14,6 +14,7 @@ param(
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(-1, 65536)][int]$CheckpointMaxMiB,
     [ValidatePattern('\A\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*\z')][string]$Q8Layers,
+    [ValidateSet('auto','off','force')][string]$CudaGraphs = 'auto',
     [switch]$FastCopy,
     [switch]$DisableConcatTile,
     [switch]$AllowExperimentalCombination,
@@ -59,6 +60,8 @@ $environment = @{
     GGML_CUDA_PTQ1_PASCAL_MULTI = $(if ($DecodeMulti) { 'on' } else { 'off' })
     GGML_CUDA_GDN_PASCAL = $Recurrent
     GGML_CUDA_GDN_PASCAL_CHUNK = $GdnChunk
+    GGML_CUDA_FORCE_GRAPHS = $(if ($CudaGraphs -eq 'force') { '1' } else { [NullString]::Value })
+    GGML_CUDA_DISABLE_GRAPHS = $(if ($CudaGraphs -eq 'off') { '1' } else { [NullString]::Value })
     GGML_CUDA_PASCAL_FAST_CPY = [string][int]$FastCopy.IsPresent
     GGML_CUDA_PASCAL_CONCAT_TILE = [string][int](-not $DisableConcatTile.IsPresent)
 }
@@ -70,11 +73,13 @@ try {
     foreach ($name in $environment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
     }
-    Write-Host "Prefill=$Prefill; Decode=$Decode; DecodeMulti=$DecodeMulti; Recurrent=$Recurrent; GdnChunk=$GdnChunk; Cache=$Cache; Draft=$DraftTokens; Context=$Context; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
+    Write-Host "Prefill=$Prefill; Decode=$Decode; DecodeMulti=$DecodeMulti; Recurrent=$Recurrent; GdnChunk=$GdnChunk; Cache=$Cache; Draft=$DraftTokens; Context=$Context; CudaGraphs=$CudaGraphs; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
     & $serverPath @arguments
     if ($LASTEXITCODE -ne 0) { throw "llama-server exited with code $LASTEXITCODE." }
 } finally {
     foreach ($name in $previous.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        $value = $previous[$name]
+        if ($null -eq $value) { $value = [NullString]::Value }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
     }
 }
