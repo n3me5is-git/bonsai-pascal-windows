@@ -190,7 +190,7 @@ def patch_moe_host_memory(cuda):
         // Keep host-pinned expert weights within half the available physical
         // RAM. An explicit GGML_MOE_ZC_SHARE_GB still overrides this limit.
         g_zc.budget = GlobalMemoryStatusEx(&memory) ?
-            std::min(g_zc.budget, size_t(memory.ullAvailPhys / 2)) : 0;
+            (std::min)(g_zc.budget, size_t(memory.ullAvailPhys / 2)) : 0;
 #else
 """ + original + "\n#endif"
     rewrite(source, original, windows)
