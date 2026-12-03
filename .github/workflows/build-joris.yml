@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - .github/workflows/build-joris.yml
       - scripts/port-pascal.py
-      - scripts/start-joris.ps1
+    branches-ignore:
+      - 'work/**'
 
 permissions:
   contents: read
@@ -88,7 +88,7 @@ jobs:
           $code = & $objdump --list-elf $cuda.FullName
           if (($code -join "`n") -notmatch 'sm_61') { throw 'No native sm_61 CUDA code found' }
           New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item build/bin/*.dll, $server.FullName, build/bin/llama-bench.exe, source/LICENSE, scripts/start-joris.ps1 -Destination dist
+          Copy-Item build/bin/*.dll, $server.FullName, build/bin/llama-bench.exe, source/LICENSE, scripts/start-joris.ps1, licenses/ArtyomITA-MIT.txt -Destination dist
           foreach ($pattern in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'nvrtc*.dll', 'nvJitLink*.dll') {
             $libraries = Get-ChildItem (Join-Path $env:CUDA_ROOT 'bin') -Filter $pattern
             if (-not $libraries -and -not $pattern.Contains('*')) { throw "CUDA library missing: $pattern" }
