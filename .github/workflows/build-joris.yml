@@ -1,10 +1,12 @@
-name: Build Joris PTQ1 for Windows Pascal
+name: Build unified Pascal preview for Windows
 
 on:
   workflow_dispatch:
   push:
     paths:
       - .github/workflows/build-joris.yml
+      - scripts/port-pascal.py
+      - scripts/start-joris.ps1
 
 permissions:
   contents: read
@@ -17,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: bonsai27b-joris
+          - name: bonsai-pascal-unified-preview
             source: e87f2da550c30e882b9711f75b4c6c6ef6094f42
     env:
       BUILD_PROFILE: ${{ matrix.name }}
@@ -28,6 +30,7 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Fetch pinned source
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -43,6 +46,13 @@ jobs:
           foreach ($patch in (Get-ChildItem patches/patches/*.patch | Sort-Object Name)) {
             git -C source apply --index $patch.FullName
           }
+
+      - name: Apply the guarded Pascal ports
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/port-pascal.py source
+          git -C source diff --check
+          git -C source diff --cached --check
 
       - name: Install CUDA toolkit on the hosted runner
         run: |
@@ -78,7 +88,7 @@ jobs:
           $code = & $objdump --list-elf $cuda.FullName
           if (($code -join "`n") -notmatch 'sm_61') { throw 'No native sm_61 CUDA code found' }
           New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item build/bin/*.dll, $server.FullName, build/bin/llama-bench.exe, source/LICENSE -Destination dist
+          Copy-Item build/bin/*.dll, $server.FullName, build/bin/llama-bench.exe, source/LICENSE, scripts/start-joris.ps1 -Destination dist
           foreach ($pattern in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'nvrtc*.dll', 'nvJitLink*.dll') {
             $libraries = Get-ChildItem (Join-Path $env:CUDA_ROOT 'bin') -Filter $pattern
             if (-not $libraries -and -not $pattern.Contains('*')) { throw "CUDA library missing: $pattern" }
