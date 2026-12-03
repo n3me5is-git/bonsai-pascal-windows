@@ -50,7 +50,7 @@ static bool w1_cpy_f32_fast(cudaStream_t stream, const ggml_tensor * const * src
         const char * flag = std::getenv("GGML_CUDA_PASCAL_FAST_CPY");
         return flag && std::strcmp(flag, "1") == 0;
     }();
-    if (!enabled || n != 1 || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_PASCAL) {
+    if (!enabled || n != 1 || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != 610) {
         return false;
     }
     const ggml_tensor * s = srcs[0];
@@ -130,7 +130,7 @@ def patch_concat(cuda):
         return !flag || std::strcmp(flag, "0") != 0;
     }();
     const bool use_prefix_tile = pascal_tile_enabled ||
-        ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_PASCAL;""")
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc != 610;""")
     rewrite(cuda / "concat.cu",
             "} else if (dim == 0 && src0->ne[2] == 1",
             "} else if (use_prefix_tile && dim == 0 && src0->ne[2] == 1")
