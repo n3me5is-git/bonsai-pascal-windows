@@ -1,0 +1,63 @@
+name: Locate Joris Pascal patch base
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/joris-preflight.yml
+permissions:
+  contents: read
+jobs:
+  locate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Locate matching upstream trees and apply patches sequentially
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init patches
+          git -C patches fetch --depth 1 https://github.com/joris-sta/llama-cpp-pascal.git 2c106ec878efa05c086b2309515c7ac2190df2bb
+          git -C patches checkout --detach FETCH_HEAD
+          git clone --filter=blob:none --single-branch https://github.com/spiritbuun/buun-llama-cpp.git upstream
+          export PATCH_ROOT="$PWD/patches/patches"
+          cd upstream
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+          patches = sorted(pathlib.Path(os.environ['PATCH_ROOT']).glob('*.patch'))
+          assert len(patches) == 5, patches
+          first = patches[0].read_text()
+          preimages = {}
+          for match in re.finditer(r'^diff --git a/(.+?) b/(.+?)\n(?:[^\n]*\n)*?index ([0-9a-f]+)\.\.[0-9a-f]+', first, re.M):
+              if set(match[3]) != {'0'}:
+                  preimages[match[1]] = match[3]
+          assert len(preimages) >= 5, preimages
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True)
+          history = git('log', '--all', '--since=2026-08-01', '--until=2026-11-12', '--format=%H', '--', *preimages).splitlines()
+          best = []
+          for rev in history:
+              tree = git('ls-tree', '-r', rev, '--', *preimages)
+              blobs = {line.split('\t',1)[1]:line.split()[2] for line in tree.splitlines()}
+              count = sum(blobs.get(path,'').startswith(blob) for path,blob in preimages.items())
+              best.append((count, rev))
+          best.sort(key=lambda result: -result[0])
+          print('Preimages:', preimages, 'Best matches:', best[:6], flush=True)
+          for count, rev in best[:12]:
+              if count < len(preimages) - 1:
+                  break
+              subprocess.run(['git','checkout','--detach','--force',rev],check=True)
+              for patch in patches:
+                  result = subprocess.run(['git','apply','--index',str(patch)],capture_output=True,text=True)
+                  if result.returncode:
+                      print(rev, patch.name, result.stderr, flush=True)
+                      break
+              else:
+                  print('All five patches applied to', rev)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                      summary.write(f'All five Joris patches apply to spiritbuun/buun-llama-cpp @ {rev}.\n')
+                  break
+          else:
+              raise SystemExit('No matching and fully applicable public base was found.')
+          if not best or best[0][0] < len(preimages) - 1 or result.returncode:
+              raise SystemExit('No matching and fully applicable public base was found.')
+          PY
