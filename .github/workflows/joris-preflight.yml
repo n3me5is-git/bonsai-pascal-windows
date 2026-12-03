@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - .github/workflows/joris-preflight.yml
+      - scripts/apply-joris.py
 permissions:
   contents: read
 jobs:
@@ -93,3 +94,22 @@ jobs:
             fi
           done
           echo "All five Joris patches apply to $ENGINE_REPO @ $ENGINE_REV"
+  verify_rebased_buun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Apply resolved patches and the Windows Pascal overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q patches
+          git -C patches fetch --depth 1 https://github.com/joris-sta/llama-cpp-pascal.git 2c106ec878efa05c086b2309515c7ac2190df2bb
+          git -C patches checkout -q --detach FETCH_HEAD
+          git init -q engine
+          git -C engine fetch --depth 1 https://github.com/spiritbuun/buun-llama-cpp.git 1e50db7be8e87d80d660f6ea18e01f2a599ffcba
+          git -C engine checkout -q --detach FETCH_HEAD
+          python3 scripts/apply-joris.py engine patches/patches
+          python3 scripts/port-pascal.py engine
+          git -C engine diff --check
+          git -C engine diff --cached --check

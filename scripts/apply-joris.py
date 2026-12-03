@@ -1,0 +1,62 @@
+"""Apply the pinned Joris series to the baseline or the November Buun revision."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+NOVEMBER_BUUN = "1e50db7be8e87d80d660f6ea18e01f2a599ffcba"
+BASELINE_BUUN = "e87f2da550c30e882b9711f75b4c6c6ef6094f42"
+TURBO3_PATCH = "0001-turbo3-hard-native-compressed-KV-flash-attention-til.patch"
+
+
+def november_turbo3_patch(patch):
+    # The upstream FP16 40-wide tiles were retuned. Joris inserts three
+    # single-column cases immediately above them. Match the new context
+    # without reverting any upstream tuning or changing those Pascal cases.
+    beginning = "+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(512, 512, 1, 64, 2, 64, 64)\n"
+    old = (
+        beginning
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  64,  40)\n"
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  64,  40)\n"
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  64,  40)\n"
+    )
+    new = (
+        beginning
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2, 128, 3, 128,  40)\n"
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2, 128,  40)\n"
+        + "     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 128, 3, 128,  40)\n"
+    )
+    if patch.count(old) != 1:
+        raise ValueError("Unexpected original Turbo3 tile-table context")
+    return patch.replace(old, new, 1)
+
+
+def apply_patches(source, patch_dir):
+    git = ["git", "-C", str(source)]
+    revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    if revision not in (BASELINE_BUUN, NOVEMBER_BUUN):
+        raise ValueError(f"No reviewed Joris patch base for {revision}")
+
+    patches = sorted(patch_dir.glob("*.patch"))
+    if len(patches) != 5 or patches[0].name != TURBO3_PATCH:
+        raise ValueError("Unexpected Joris patch series")
+
+    with tempfile.TemporaryDirectory() as work:
+        for patch in patches:
+            patch_path = patch.resolve()
+            if revision == NOVEMBER_BUUN and patch.name == TURBO3_PATCH:
+                patch_path = Path(work) / patch.name
+                adapted = november_turbo3_patch(patch.read_text(encoding="utf-8"))
+                patch_path.write_text(adapted, encoding="utf-8", newline="\n")
+            print(f"Applying {patch.name}", flush=True)
+            subprocess.run(git + ["apply", "--index", str(patch_path)], check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source", type=Path)
+    parser.add_argument("patch_dir", type=Path)
+    args = parser.parse_args()
+    apply_patches(args.source, args.patch_dir)
