@@ -1,0 +1,40 @@
+name: Summarize Pascal compiler errors
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-build.yml]
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: "Windows build run ID"
+        required: true
+        type: string
+  workflow_run:
+    workflows: ["Build unified Pascal preview for Windows"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  diagnose:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ github.event.workflow_run.id || inputs.build_run || '47205699967' }}
+    steps:
+      - name: Extract compiler errors from the Windows job
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions"
+          id="$(gh api "$endpoint/runs/$BUILD_RUN/jobs" --jq '.jobs[] | select(.name | startswith("build")) | .id' | head -n 1)"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          log="$(mktemp)"
+          gh api "$endpoint/jobs/$id/logs" > "$log"
+          grep -aE 'FAILED:|fatal error|[(][0-9]+[)]: error|error C[0-9]+|error LNK[0-9]+|error [A-Z]{2,}[0-9]+:|ninja: build stopped| errors? detected in |ptxas (fatal|error)' "$log" | cut -c 1-600 | awk 'NR<=50' || true
+          grep -aE '\[[0-9]+/[0-9]+\] (Building|Linking|Generating)' "$log" | cut -c 1-200 | tail -n 12 || true
