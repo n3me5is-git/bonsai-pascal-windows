@@ -162,6 +162,40 @@ def patch_concat(cuda):
             "} else if (use_prefix_tile && dim == 0 && src0->ne[2] == 1")
 
 
+def patch_moe_host_memory(cuda):
+    source = cuda / "moe-zc-share.cu"
+    if not source.exists():
+        return
+
+    # A CUDA backend DLL cannot link back to the GGML backend registry on
+    # Windows. Query the operating system for the only value needed here.
+    rewrite(source, '#include "moe-zc-share.cuh"\n', """#include "moe-zc-share.cuh"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+""")
+    original = """        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        size_t free = 0, total = 0;
+        if (cpu) {
+            ggml_backend_dev_memory(cpu, &free, &total);
+        }
+        g_zc.budget = std::max(g_zc.budget, total / 2);"""
+    windows = """#if defined(_WIN32)
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        // Keep host-pinned expert weights within half the available physical
+        // RAM. An explicit GGML_MOE_ZC_SHARE_GB still overrides this limit.
+        g_zc.budget = GlobalMemoryStatusEx(&memory) ?
+            std::min(g_zc.budget, size_t(memory.ullAvailPhys / 2)) : 0;
+#else
+""" + original + "\n#endif"
+    rewrite(source, original, windows)
+
+
 def patch_humming_build(cuda):
     # Pascal cannot compile the Ampere Humming kernels. Retain the host
     # link contract and report unsupported shapes, letting the existing
@@ -196,6 +230,7 @@ def main():
     patch_cuda_dispatch(cuda)
     patch_decode_graphs(cuda)
     patch_concat(cuda)
+    patch_moe_host_memory(cuda)
     patch_humming_build(cuda)
 
 
