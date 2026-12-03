@@ -13,7 +13,7 @@ def replace_once(text, old, new, label):
 
 def rewrite(path, old, new):
     text = path.read_text(encoding="utf-8")
-    path.write_text(replace_once(text, old, new, str(path)), encoding="utf-8")
+    path.write_text(replace_once(text, old, new, str(path)), encoding="utf-8", newline="\n")
 
 
 # Strided-copy kernel from ArtyomITA/bonsai2-ternary-pascal, MIT.
@@ -153,7 +153,7 @@ def patch_humming_build(cuda):
     for result, name, args in declarations:
         body = 'return false;' if result == 'bool' else 'GGML_ABORT("Humming FP8 is unavailable in this Pascal build");'
         lines.append(f"{result} {name}({args}) {{ {body} }}")
-    (cuda / "pascal-humming-stubs.cu").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (cuda / "pascal-humming-stubs.cu").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     anchor = '    file(GLOB   GGML_SOURCES_CUDA "*.cu")'
     rewrite(cuda / "CMakeLists.txt", anchor, anchor + """
     list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "/humming-fp8(-block)?[.]cu$")""")
@@ -166,7 +166,7 @@ def main():
     for name in ("ggml-cuda.cu", "concat.cu"):
         file = cuda / name
         source = file.read_text(encoding="utf-8")
-        file.write_text("#include <cstdlib>\n#include <cstring>\n" + source, encoding="utf-8")
+        file.write_text("#include <cstdlib>\n#include <cstring>\n" + source, encoding="utf-8", newline="\n")
     patch_cuda_dispatch(cuda)
     patch_concat(cuda)
     patch_humming_build(cuda)
