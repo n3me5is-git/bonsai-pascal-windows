@@ -18,6 +18,8 @@ From the extracted package, run the launcher with the local GGUF and its project
 
 For prefill, keep the prompt, cache format, batch and context fixed, and repeat with `-Ptq1Mmq`. For decode, compare `-CudaGraphs decode` and `-FastCopy` individually using a fixed request. The bundled `measure-prefix.ps1` records cached and evaluated prompt tokens, time to first output and decode rate. Record dedicated and shared GPU memory during inference on Windows before increasing the configured context.
 
+PrismML also exposes an experimental `LLAMA_MTP_PREFILL_LEAN=1` runtime setting. It overlaps the drafter's catch-up for eligible text-only, single-sequence prefill batches with the target's next batch. Compare draft depths 1, 2 and 3 first, then test this setting alone with the best depth. Repeat each case in a freshly started server and compare cold and warm timings separately.
+
 The first overlay uses PrismML's cache formats and recurrent kernels. The Buun build remains the Turbo3 test target while the TCQ codec, rotated cache state and native attention integration are assessed for a PrismML port. MTP prefill and follow-up latency should be measured separately from decode throughput.
 
 See the [PrismML Pascal workflow](../.github/workflows/build-prism-pascal.yml) and the [first Windows build](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47359296751).
