@@ -6,7 +6,7 @@ param(
     [ValidateRange(1, 2048)][int]$MicroBatch = 256,
     [switch]$Ptq1Mmq,
     [ValidateSet('off','16','32')][string]$GdnChunk = 'off',
-    [ValidateSet('q4_0','q8_0','f16')][string]$Cache = 'q4_0',
+    [ValidateSet('q4_0','q8_0','turbo3','f16')][string]$Cache = 'q4_0',
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(0, 32)][int]$Checkpoints,
@@ -35,6 +35,9 @@ if ($PSBoundParameters.ContainsKey('Checkpoints')) {
 }
 if ($DraftTokens -gt 0) {
     $arguments += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$DraftTokens")
+    if ($Cache -eq 'turbo3') {
+        $arguments += @('-ctkd', 'q4_0', '-ctvd', 'q4_0')
+    }
 } else {
     $arguments += @('--spec-type', 'none')
 }
