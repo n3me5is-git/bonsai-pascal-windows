@@ -52,7 +52,7 @@ jobs:
           )
           cd portable
           sha256sum -- *.zip > SHA256SUMS.txt
-          unzip -tq -- prism-pascal-win-x64-cuda124-sm61.zip
+          unzip -tq prism-pascal-win-x64-cuda124-sm61.zip
 
       - uses: actions/upload-artifact@v4
         with:
