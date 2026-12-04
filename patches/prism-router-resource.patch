@@ -323,7 +323,7 @@
      };
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -454,8 +454,69 @@
+@@ -454,8 +454,71 @@
          return 1;
      }
  
@@ -357,7 +357,8 @@
 +        }
 +        control_http->get("/router/availability", ex_wrapper([&models](const server_http_req &) {
 +            auto res = std::make_unique<server_http_res>();
-+            res_ok(res, {{"available", !models.is_resource_paused()}});
++            res->status = 200;
++            res->data = safe_json_to_str({{"available", !models.is_resource_paused()}});
 +            return res;
 +        }));
 +        control_http->post("/router/availability", ex_wrapper([&models](const server_http_req & req) {
@@ -374,17 +375,18 @@
 +            const json body = json::parse(req.body);
 +            if (!body.contains("available") || !body["available"].is_boolean() ||
 +                    (body.contains("ttl_seconds") && !body["ttl_seconds"].is_number_integer())) {
-+                res_err(res, format_error_response("set available to a boolean and ttl_seconds to an integer", ERROR_TYPE_INVALID_REQUEST));
-+                return res;
++                throw std::invalid_argument(
++                    "set available to a boolean and ttl_seconds to an integer");
 +            }
 +            const bool available = body["available"].get<bool>();
 +            const int64_t ttl = json_value(body, "ttl_seconds", int64_t(30));
 +            if (ttl < 1 || ttl > 3600) {
-+                res_err(res, format_error_response("ttl_seconds must be between 1 and 3600", ERROR_TYPE_INVALID_REQUEST));
-+                return res;
++                throw std::invalid_argument(
++                    "ttl_seconds must be between 1 and 3600");
 +            }
 +            models.set_companion_availability(available, int(ttl));
-+            res_ok(res, {{"available", !models.is_resource_paused()}});
++            res->status = 200;
++            res->data = safe_json_to_str({{"available", !models.is_resource_paused()}});
 +            return res;
 +        }));
 +    }
@@ -394,7 +396,7 @@
      routes.get_metrics                 = models_routes->proxy_get;
      routes.post_props                  = models_routes->proxy_post;
      routes.post_completions            = models_routes->proxy_post;
-@@ -503,7 +564,11 @@
+@@ -503,7 +566,11 @@
          return 1;
      }
  
@@ -407,7 +409,7 @@
          SRV_INF("%s: cleaning up before exit...\n", __func__);
          // stop the session GC first, it finalizes live sessions and wakes pending readers
          server_stream_session_manager_stop();
-@@ -519,6 +584,16 @@
+@@ -519,6 +586,16 @@
          clean_up();
          SRV_ERR("%s", "exiting due to HTTP server error\n");
          return 1;

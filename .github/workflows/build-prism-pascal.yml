@@ -9,6 +9,7 @@ on:
       - prism-pascal-profiles
       - prism-pascal-experiments
       - prism-pascal-workstation
+      - prism-pascal-workstation-fix
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -107,8 +108,25 @@ jobs:
           set "CUDA_PATH=%CUDA_ROOT%"
           set "PATH=%CUDA_ROOT%\bin;%PATH%"
           cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_ROOT%\bin\nvcc.exe" -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF || exit /b 1
-          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj --parallel 2 || exit /b 1
-          cmake --build build --target llama-server llama-bench --parallel 4 || exit /b 1
+          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj --parallel 2 > build-cuda.log 2>&1 || (type build-cuda.log & exit /b 1)
+          cmake --build build --target llama-server llama-bench --parallel 4 > build-server.log 2>&1 || (type build-server.log & exit /b 1)
+
+      - name: Save compiler diagnostics for failed builds
+        if: failure()
+        run: |
+          $logs = Get-ChildItem -File build-*.log -ErrorAction SilentlyContinue
+          foreach ($log in $logs) {
+            "=== $($log.Name) ===" | Add-Content build-diagnostics.txt
+            $problems = Select-String -LiteralPath $log.FullName -Pattern 'error |error:|FAILED:|fatal:|ninja:'
+            if ($problems) { $problems | Select-Object -Last 120 | ForEach-Object Line | Add-Content build-diagnostics.txt }
+            else { Get-Content -LiteralPath $log.FullName -Tail 30 | Add-Content build-diagnostics.txt }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: failure() && hashFiles('build-diagnostics.txt') != ''
+        with:
+          name: prism-build-diagnostics
+          path: build-diagnostics.txt
 
       - name: Verify native CUDA code and package
         run: |
