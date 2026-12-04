@@ -1,0 +1,132 @@
+name: Publish both Pascal Windows builds
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release-paired-pascal.yml
+      - scripts/package-pascal-sources.sh
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: paired-pascal-v0.1.0
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: pascal-windows-v0.1.0
+      BUUN_TAG: pascal-preview-47229839794-runtime1
+      BUUN_ZIP: bonsai-pascal-unified-preview-win-x64-cuda124-sm61.zip
+      BUUN_SHA256: b445ff45f341844ea72e56b08e59b35cc166de20c61f5785f1a8529517347086
+      PRISM_RUN: '47372853375'
+      PRISM_ARTIFACT_ID: '15859737141'
+      PRISM_ARTIFACT_SHA256: sha256:4a68efcef32bd3debfc2c8cb4045f1b74d80a38aca634c4160b600689fdd878d
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Fetch and verify the input packages
+        shell: bash
+        run: |
+          mkdir -p incoming work/buun work/prismml release
+          gh release download "$BUUN_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$BUUN_ZIP" --dir incoming
+          printf '%s  %s\n' "$BUUN_SHA256" "incoming/$BUUN_ZIP" | sha256sum --check --strict
+          actual="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PRISM_ARTIFACT_ID" --jq .digest)"
+          test "$actual" = "$PRISM_ARTIFACT_SHA256"
+          gh run download "$PRISM_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name prism-pascal-portable-win-x64-cuda124-sm61 --dir incoming/prismml
+          (cd incoming/prismml; sha256sum --check --strict SHA256SUMS.txt)
+          unzip -q "incoming/$BUUN_ZIP" -d work/buun
+          unzip -q incoming/prismml/prism-pascal-win-x64-cuda124-sm61.zip -d work/prismml
+          for engine in buun prismml; do
+            (cd "work/$engine"; tr -d '\r' < SHA256SUMS.txt | sha256sum --check --strict --quiet)
+          done
+
+      - name: Include launchers and verify the Windows runtime DLLs
+        shell: bash
+        run: |
+          cp scripts/start-joris.ps1 work/buun/
+          grep -Fq -- "'--spec-type', 'none'" work/buun/start-joris.ps1
+          cp licenses/Joris-sta-MIT.txt work/buun/
+          for engine in buun prismml; do
+            cp scripts/measure-checkpoint.ps1 "work/$engine/"
+          done
+          python3 - work/buun work/prismml <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          required = {
+              "llama-server.exe", "llama-bench.exe", "ggml-cuda.dll", "cudart64_12.dll",
+              "cublas64_12.dll", "cublaslt64_12.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll",
+              "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll",
+              "license-openssl.txt", "windows-runtimes.txt", "build.txt",
+          }
+          bundled_runtime = re.compile(
+              r"^(?:msvcp\d|vcruntime\d|vcomp\d|libomp|libssl|libcrypto|cudart|cublas|nvrtc|nvjitlink)",
+              re.IGNORECASE,
+          )
+          for root in map(Path, sys.argv[1:]):
+              files = {path.name.lower(): path for path in root.iterdir() if path.is_file()}
+              missing = sorted(required - files.keys())
+              if missing:
+                  raise SystemExit(f"{root} is missing: {', '.join(missing)}")
+              for pe in files.values():
+                  if pe.suffix.lower() not in {".dll", ".exe"}:
+                      continue
+                  output = subprocess.run(
+                      ["objdump", "-p", str(pe)], check=True, capture_output=True, text=True,
+                      errors="replace", timeout=90,
+                  ).stdout
+                  for dependency in re.findall(r"DLL Name:\s*([^\s]+)", output):
+                      if bundled_runtime.match(dependency) and dependency.lower() not in files:
+                          raise SystemExit(f"{root}: {pe.name} requires {dependency}")
+              print(f"{root}: Windows runtime files and redistributable DLL imports checked")
+          PY
+          for engine in buun prismml; do
+            (
+              cd "work/$engine"
+              find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\0' |
+                sort -z | xargs -0 sha256sum -- > SHA256SUMS.txt
+              sha256sum --check --strict --quiet SHA256SUMS.txt
+              zip -q -1 -r "../../release/bonsai-pascal-$engine-win-x64-cuda124-sm61.zip" .
+            )
+            unzip -tq "release/bonsai-pascal-$engine-win-x64-cuda124-sm61.zip"
+          done
+
+      - name: Assemble and verify both source trees
+        shell: bash
+        run: |
+          bash scripts/package-pascal-sources.sh
+          (cd release; sha256sum -- *.zip *.tar.gz > SHA256SUMS.txt; sha256sum --check --strict SHA256SUMS.txt)
+
+      - name: Publish the verified downloads together
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          Two portable Windows x64 builds for NVIDIA Pascal compute capability 6.1 and CUDA 12.4.1. Extract the Windows ZIPs into separate folders.
+
+          - **Buun** includes the unified Pascal patches, Turbo3, the GDN modes, and the launcher fix that explicitly disables speculative decoding when `-DraftTokens 0` is selected. Turbo3 without MTP was exercised on a GTX 1070 Ti.
+          - **PrismML** includes Pascal PTQ1_0 prefill, GDN chunks, Turbo3, graph controls and PrismML's MTP implementation. The native Windows build and package passed GitHub Actions. Its runtime performance and the port's output quality still need measurement on Pascal.
+          - **Sources** contains both engine source trees with their patches applied, plus the pinned build recipes and launchers.
+
+          Both ZIPs include the server and bench executables, CUDA libraries, OpenSSL, Visual C++ and OpenMP runtime DLLs, launcher scripts, benchmark scripts and licenses. The NVIDIA display driver supplies the CUDA driver DLL. Use existing GGUF model and projector files.
+
+          [Buun build](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47229839794) · [PrismML build](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47367055305) · [PrismML launch options](https://github.com/n3me5is-git/bonsai-pascal-windows/blob/prism-pascal-turbo3/docs/prism-pascal.md)
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/current-release.json" 2>/dev/null; then
+            test "$(jq -r .isDraft "$RUNNER_TEMP/current-release.json")" = true
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+              --title 'Bonsai Pascal Windows v0.1.0 · Buun and PrismML' --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$RELEASE_TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
