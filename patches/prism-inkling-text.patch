@@ -150,6 +150,20 @@ index 4ae6d94..9ba3995 100644
          gqa_ratio_eff *= 2;
      }
  
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 97250c2..bb35241 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -59,6 +59,9 @@ set_target_properties(llama PROPERTIES
+     UNITY_BUILD_BATCH_SIZE 16
+ )
+ 
++# Compile these models separately so the compatibility workflow can check them directly.
++set_source_files_properties(models/inkling2.cpp models/inkling2-loop.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
++
+ # exclude non-model sources from unity build
+ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
+     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index e2d6837..94a1474 100644
 --- a/src/llama-arch.cpp
