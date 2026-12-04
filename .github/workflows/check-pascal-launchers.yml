@@ -1,0 +1,46 @@
+name: Check Pascal launcher arguments
+
+on:
+  push:
+    branches:
+      - prism-pascal
+    paths:
+      - .github/workflows/check-pascal-launchers.yml
+      - scripts/start-joris.ps1
+      - scripts/start-prism-pascal.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check Windows PowerShell argument forwarding
+        shell: powershell
+        run: |
+          $stub = Join-Path $env:RUNNER_TEMP 'record-server-args.ps1'
+          $model = Join-Path $env:RUNNER_TEMP 'test.gguf'
+          @'
+          ConvertTo-Json -InputObject @($args) -Compress
+          exit 0
+          '@ | Set-Content -LiteralPath $stub -Encoding Ascii
+          New-Item -ItemType File -Path $model | Out-Null
+          foreach ($script in 'scripts/start-joris.ps1', 'scripts/start-prism-pascal.ps1') {
+              foreach ($draft in 0, 3) {
+                  $json = & $script -Server $stub -Model $model -DraftTokens $draft
+                  $argv = @(ConvertFrom-Json -InputObject $json)
+                  $specIndex = [Array]::IndexOf($argv, '--spec-type')
+                  $expected = if ($draft -eq 0) { 'none' } else { 'draft-mtp' }
+                  if ($specIndex -lt 0 -or $argv[$specIndex + 1] -ne $expected) {
+                      throw "$script passed incorrect --spec-type for DraftTokens=$draft"
+                  }
+                  $draftIndex = [Array]::IndexOf($argv, '--spec-draft-n-max')
+                  if (($draft -eq 0 -and $draftIndex -ge 0) -or
+                      ($draft -gt 0 -and ($draftIndex -lt 0 -or $argv[$draftIndex + 1] -ne "$draft"))) {
+                      throw "$script passed incorrect --spec-draft-n-max for DraftTokens=$draft"
+                  }
+              }
+          }
