@@ -1,0 +1,23 @@
+# PrismML on Windows Pascal
+
+This branch builds PrismML's `9470eb93d407b2f6457b18b5910e84c95a0bb041` for native sm_61 on GitHub Actions. It uses PrismML's PTQ1_0 decoder, built-in MTP implementation, Vision projector support and Web UI. The CUDA overlay keeps the original dispatch paths available in the same executable for comparisons.
+
+| Launcher flag | Behavior on sm_61 |
+| --- | --- |
+| `-Ptq1Mmq` | Enables the Pascal DP4A tiles for PTQ1_0 prompt matmuls. Adapted from [Joris's PTQ1 patch](https://github.com/joris-sta/llama-cpp-pascal/tree/2c106ec878efa05c086b2309515c7ac2190df2bb/patches). |
+| `-CudaGraphs decode` | Opts into CUDA graphs for small quantized batches. `force` permits capture without the narrow-batch filter. The default `auto` keeps PrismML's architecture gate. |
+| `-FastCopy` | Enables the [ArtyomITA](https://github.com/ArtyomITA/bonsai2-ternary-pascal) Pascal path for aligned, non-overlapping F32 strided copies. |
+| `-DisableConcatTile` | Disables PrismML's existing tiled transposed concat dispatch on Pascal for a control measurement. |
+| `-DraftTokens 0` | Passes `--spec-type none` explicitly. Values 1–3 opt into PrismML's built-in MTP head. |
+
+From the extracted package, run the launcher with the local GGUF and its projector:
+
+```powershell
+.\start-prism-pascal.ps1 -Server .\llama-server.exe -Model .\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf -VisionProjector .\Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf -Context 8192 -DraftTokens 0
+```
+
+For prefill, keep the prompt, cache format, batch and context fixed, and repeat with `-Ptq1Mmq`. For decode, compare `-CudaGraphs decode` and `-FastCopy` individually using a fixed request. The bundled `measure-prefix.ps1` records cached and evaluated prompt tokens, time to first output and decode rate. Record dedicated and shared GPU memory during inference on Windows before increasing the configured context.
+
+The first overlay uses PrismML's cache formats and recurrent kernels. The Buun build remains the Turbo3 test target while the TCQ codec, rotated cache state and native attention integration are assessed for a PrismML port. MTP prefill and follow-up latency should be measured separately from decode throughput.
+
+See the [PrismML Pascal workflow](../.github/workflows/build-prism-pascal.yml) and the [first Windows build](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47359296751).
