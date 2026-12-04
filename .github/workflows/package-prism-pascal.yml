@@ -1,0 +1,61 @@
+name: Package the PrismML Pascal preview
+
+on:
+  workflow_run:
+    workflows: ['Build PrismML for Windows Pascal']
+    branches: [prism-pascal]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: ID of the successful PrismML Windows build
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      BUILD_RUN: ${{ github.event.workflow_run.id || inputs.build_run }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Fetch and verify the Windows build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name prism-pascal-win-x64-cuda124-sm61 --dir package
+          test -f package/llama-server.exe
+          test -f package/ggml-cuda.dll
+          test -f package/start-prism-pascal.ps1
+          cd package
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --check --strict --quiet
+
+      - name: Assemble the portable ZIP with license notices
+        run: |
+          cp licenses/ArtyomITA-MIT.txt licenses/Joris-sta-MIT.txt package/
+          mkdir portable
+          (
+            cd package
+            printf '\nBuild workflow run: %s\n' "$BUILD_RUN" >> BUILD.txt
+            find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\0' |
+              sort -z | xargs -0 sha256sum -- > SHA256SUMS.txt
+            sha256sum --check --strict --quiet SHA256SUMS.txt
+            zip -q -1 -r ../portable/prism-pascal-win-x64-cuda124-sm61.zip .
+          )
+          cd portable
+          sha256sum -- *.zip > SHA256SUMS.txt
+          unzip -tq -- prism-pascal-win-x64-cuda124-sm61.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-pascal-portable-win-x64-cuda124-sm61
+          path: portable/
+          if-no-files-found: error
