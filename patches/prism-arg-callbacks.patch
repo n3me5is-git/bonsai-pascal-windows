@@ -1,0 +1,71 @@
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3767,35 +3767,50 @@
+             }
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    static const auto set_pascal_profile_mode = [](std::string & field, const std::string & value,
++            std::initializer_list<const char *> choices) {
++        if (std::find(choices.begin(), choices.end(), value) == choices.end()) {
++            throw std::invalid_argument("invalid Pascal profile mode: " + value);
++        }
++        field = value;
++    };
+     const auto add_pascal_profile_option = [&](const char * name, const char * help,
+-            std::string common_params_pascal_profile::* field, std::vector<std::string> choices) {
+-        add_opt(common_arg(
+-            {name}, "MODE", help,
+-            [name, field, choices = std::move(choices)](common_params & params, const std::string & value) {
+-                if (std::find(choices.begin(), choices.end(), value) == choices.end()) {
+-                    throw std::invalid_argument(std::string("invalid value for ") + name + ": " + value);
+-                }
+-                params.pascal_profile.*field = value;
+-            }
+-        ).set_examples({LLAMA_EXAMPLE_SERVER}));
++            void (*handler)(common_params &, const std::string &)) {
++        add_opt(common_arg({name}, "MODE", help, handler).set_examples({LLAMA_EXAMPLE_SERVER}));
+     };
+ 
+     add_pascal_profile_option("--cuda-fusion", "CUDA fusion policy: auto, off, matvec-off, ptq1-off",
+-        &common_params_pascal_profile::fusion, {"auto", "off", "matvec-off", "ptq1-off"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.fusion, value, {"auto", "off", "matvec-off", "ptq1-off"});
++        });
+     add_pascal_profile_option("--cuda-pascal-ptq1-mmq", "Pascal PTQ1_0 DP4A prefill: on, off",
+-        &common_params_pascal_profile::ptq1_mmq, {"on", "off"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.ptq1_mmq, value, {"on", "off"});
++        });
+     add_pascal_profile_option("--cuda-pascal-ptq1-fusion-2col", "experimental Pascal PTQ1_0 two-column gate fusion: on, off",
+-        &common_params_pascal_profile::ptq1_fusion_2col, {"on", "off"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.ptq1_fusion_2col, value, {"on", "off"});
++        });
+     add_pascal_profile_option("--cuda-pascal-gdn-chunk", "Pascal GDN prefill chunk size: off, 16, 32",
+-        &common_params_pascal_profile::gdn_chunk, {"off", "16", "32"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.gdn_chunk, value, {"off", "16", "32"});
++        });
+     add_pascal_profile_option("--cuda-pascal-graphs", "CUDA graphs policy: auto, off, decode, force",
+-        &common_params_pascal_profile::graphs, {"auto", "off", "decode", "force"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.graphs, value, {"auto", "off", "decode", "force"});
++        });
+     add_pascal_profile_option("--cuda-pascal-fast-copy", "Pascal aligned CUDA copy path: on, off",
+-        &common_params_pascal_profile::fast_copy, {"on", "off"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.fast_copy, value, {"on", "off"});
++        });
+     add_pascal_profile_option("--cuda-pascal-concat-tile", "Pascal tiled CUDA concat path: on, off",
+-        &common_params_pascal_profile::concat_tile, {"on", "off"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.concat_tile, value, {"on", "off"});
++        });
+     add_pascal_profile_option("--mtp-prefill", "MTP prompt catch-up: default, kv-only, lean",
+-        &common_params_pascal_profile::mtp_prefill, {"default", "kv-only", "lean"});
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.mtp_prefill, value, {"default", "kv-only", "lean"});
++        });
+ 
+     add_opt(common_arg(
+         {"--mmproj-gpu-on-demand"},
