@@ -52,6 +52,9 @@ if ($Q8Layers) {
 }
 if ($DraftTokens -gt 0) {
     $arguments += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$DraftTokens", '-ctkd', 'q4_0', '-ctvd', 'q4_0')
+} else {
+    # The engine can auto-enable MTP from the model metadata when the flag is omitted.
+    $arguments += @('--spec-type', 'none')
 }
 
 $environment = @{
