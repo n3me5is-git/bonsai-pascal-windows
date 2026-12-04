@@ -1015,10 +1015,10 @@ index 0000000..e549f5c
 +}
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
 new file mode 100644
-index 0000000..cbd368c
+index 0000000..ced8f77
 --- /dev/null
 +++ b/src/models/inkling2.cpp
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,503 @@
 +#include "models.h"
 +#include "../llama-memory-hybrid-iswa.h"
 +
@@ -1080,13 +1080,21 @@ index 0000000..cbd368c
 +
 +void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 +    LLAMA_LOAD_LOCALS;
++
 +    if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
 +        throw std::runtime_error("inkling2: tokenizer size must equal the unpadded vocabulary size");
 +    }
-+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, hparams.n_vocab_padded}, 0);
++
++    const int64_t n_vocab_padded = hparams.n_vocab_padded;
++    const int64_t n_rel          = hparams.n_relative;
++    const int64_t n_conv         = hparams.n_shortconv_l_cache;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,      "weight"),    {n_embd, n_vocab_padded}, 0);
 +    tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
-+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, hparams.n_vocab_padded}, 0);
-+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++
++    // output
++    output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
++    output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
 +    output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
 +
 +    for (int i = 0; i < n_layer_phys(); ++i) {
@@ -1120,23 +1128,28 @@ index 0000000..cbd368c
 +        layer.ffn_post_conv  = create_tensor(tn(LLM_TENSOR_FFN_POST_CONV,  "weight", i), {n_conv, n_embd}, 0);
 +
 +        if (hparams.is_swa(i)) {
-+            l.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++            layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
 +        } else {
-+            l.attn_q_inp_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_INP_NORM, "weight", i), {n_embd}, 0);
-+            l.attn_k_inp_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_INP_NORM, "weight", i), {n_embd}, 0);
-+            l.attn_v_inp_norm = create_tensor(tn(LLM_TENSOR_ATTN_V_INP_NORM, "weight", i), {n_embd}, 0);
-+            l.attn_k_conv_proj = create_tensor(tn(LLM_TENSOR_ATTN_K_CONV_PROJ, "weight", i), {n_embd, kernel*nk}, 0);
-+            l.attn_v_conv_proj = create_tensor(tn(LLM_TENSOR_ATTN_V_CONV_PROJ, "weight", i), {n_embd, kernel*nk}, 0);
++            // full-attention layers: separate Q, K and V input norms, and input-dependent taps for the K and V convolutions
++            layer.attn_q_inp_norm  = create_tensor(tn(LLM_TENSOR_ATTN_Q_INP_NORM,  "weight", i), {n_embd}, 0);
++            layer.attn_k_inp_norm  = create_tensor(tn(LLM_TENSOR_ATTN_K_INP_NORM,  "weight", i), {n_embd}, 0);
++            layer.attn_v_inp_norm  = create_tensor(tn(LLM_TENSOR_ATTN_V_INP_NORM,  "weight", i), {n_embd}, 0);
++            layer.attn_k_conv_proj = create_tensor(tn(LLM_TENSOR_ATTN_K_CONV_PROJ, "weight", i), {n_embd, n_conv*n_head_kv}, 0);
++            layer.attn_v_conv_proj = create_tensor(tn(LLM_TENSOR_ATTN_V_CONV_PROJ, "weight", i), {n_embd, n_conv*n_head_kv}, 0);
 +        }
++
++        // block attention residuals
 +        if (i > 0) {
-+            l.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, 0);
++            layer.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, 0);
 +        }
-+        l.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, 0);
-+        l.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
-+        l.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
-+        l.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
-+        l.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*hparams.n_ff_exp(i), n_expert}, 0);
-+        l.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {hparams.n_ff_exp(i), n_embd, n_expert}, 0);
++        layer.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, 0);
++
++        // MoE
++        layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
++        layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
++        layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
++        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
++        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
 +    }
 +}
 +
@@ -1191,6 +1204,67 @@ index 0000000..cbd368c
 +    auto * scores = ggml_mul_mat(ctx0, states, queries);
 +    scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 +    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++}
++
++void llama_model_inkling2::graph::build_conv_state_store(
++        llm_graph_input_rs * inp,
++        ggml_tensor * s,
++        ggml_tensor * conv_x,
++            int64_t   n_cols,
++             size_t   offs) const {
++    const auto * mctx_cur = inp->mctx;
++
++    const int64_t n        = conv_x->ne[0] - n_cols; // n_seq_tokens
++    const int64_t channels = conv_x->ne[1];
++    const int64_t n_seqs   = conv_x->ne[2];
++
++    const size_t row_size  = s->nb[1];
++    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
++
++    if (cparams.n_rs_seq == 0) {
++        ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
++                n_cols, channels, n_seqs,
++                conv_x->nb[1], conv_x->nb[2],
++                ggml_row_size(conv_x->type, n));
++
++        ggml_tensor * cell = ggml_view_2d(ctx0, s,
++                n_cols*channels, n_seqs,
++                row_size, cell_offs);
++
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
++        return;
++    }
++
++    // [TAG_RECURRENT_ROLLBACK_SPLITS]
++    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
++    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
++    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
++    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
++    const int64_t Kw = std::min(n, K);
++
++    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
++    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
++    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
++    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
++    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
++    cb(s_slot_rev, "s_slot_rev", -1);
++
++    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
++
++    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
++    // consecutive windows start one element apart, so they overlap
++    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
++            n_cols, Kw, channels, n_seqs,
++            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
++            ggml_row_size(conv_x->type, n - (Kw - 1)));
++
++    // [n_cols, slot, channel, seq] view of the cells of this ubatch
++    ggml_tensor * slots = ggml_view_4d(ctx0, s,
++            n_cols, K, channels, n_seqs,
++            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
++            cell_offs);
++
++    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
 +}
 +
 +ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * dynamic,
@@ -1449,10 +1523,10 @@ index 0000000..cbd368c
 +    build_output(cur, blocks);
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index ca8ca17..f72302c 100644
+index ca8ca17..b93e0fb 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2413,6 +2413,91 @@ struct llama_model_falcon_h1 : public llama_model_base {
+@@ -2413,6 +2413,93 @@ struct llama_model_falcon_h1 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -1478,6 +1552,8 @@ index ca8ca17..f72302c 100644
 +        graph(const llama_model_inkling2 & model, const llm_graph_params & params);
 +        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
 +        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
++        void build_conv_state_store(llm_graph_input_rs * inp, ggml_tensor * state, ggml_tensor * conv_x,
++                int64_t n_cols, size_t offset) const;
 +        ggml_tensor * convolve(
 +                ggml_tensor * cur,
 +                ggml_tensor * weight,
