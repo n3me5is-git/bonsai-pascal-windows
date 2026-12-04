@@ -1,0 +1,69 @@
+name: Build NeMo Speech for Windows Pascal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [nemo-speech-pascal-cuda]
+    paths: [.github/workflows/build-nemo-pascal.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-sm61:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: nemo
+    steps:
+      - name: Fetch pinned NeMo Speech source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: NVIDIA/NeMo-Speech.cpp
+          ref: abb0523d8c9cd47737ebf0f6cbe389e5537ff0f8
+          path: nemo
+          persist-credentials: false
+
+      - name: Initialize upstream dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config core.autocrlf false
+          git submodule update --init --depth 1 llama.cpp third_party/cpp-httplib
+          ./scripts/windows/install-build-prerequisites.ps1 -Architecture x64
+
+      - name: Install CUDA 12.8
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d
+        with:
+          cuda: '12.8.1'
+          method: network
+
+      - name: Build ASR, diarization and HTTP server for sm_61
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --version
+          nvcc --version
+          $cudaFlags = '-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler'
+          $cmakeArgs = @('-DGGML_NATIVE=OFF', $cudaFlags)
+          ./scripts/windows/build.ps1 -Backend cuda -Profile server -Architecture x64 -CudaArch 61-real -BuildDir "${{ github.workspace }}\nemo\build\pascal" -CMakeArgs $cmakeArgs
+
+      - name: Package the engine and runtime libraries
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/windows/package-release.ps1 -BuildDir build/pascal -Architecture x64 -Backend cuda -Version 0.3.1-pascal -OutputDir release-artifacts
+          $archive = Get-Item release-artifacts/*.zip
+          $bundle = Join-Path $env:RUNNER_TEMP 'nemo-check'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $bundle
+          $backend = Get-Item "$bundle\*\bin\ggml-cuda.dll"
+          $architectures = & (Join-Path $env:CUDA_PATH 'bin\cuobjdump.exe') --list-elf $backend.FullName
+          $architectures | Set-Content release-artifacts/cuda-architectures.txt
+          if (($architectures -join "`n") -notmatch 'sm_61') { throw 'No native sm_61 device code in the archive.' }
+          Get-Item "$bundle\*\bin\nemo-speech.exe", "$bundle\*\bin\cublas64_12.dll" | Select-Object Name, Length
+
+      - name: Upload Windows Pascal package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: nemo-speech-windows-x64-cuda12-sm61
+          path: nemo/release-artifacts/*
+          if-no-files-found: error
