@@ -14,6 +14,7 @@ on:
       - patches/prism-turbo3-sm61.patch
       - patches/prism-profile-options.patch
       - scripts/start-prism-pascal.ps1
+      - scripts/measure-checkpoint.ps1
       - scripts/models.example.ini
       - scripts/complete-windows-runtime.ps1
 
@@ -119,7 +120,7 @@ jobs:
             "PrismML source: $env:SOURCE_REV"
             "Package commit: $env:GITHUB_SHA"
             'CUDA 12.4.1, native sm_61'
-            'Use start-prism-pascal.ps1 with default flags for the upstream path.'
+            'Use models.example.ini to configure model-specific runtime options.'
             'The hosted runner verifies packaging. GPU inference needs a Pascal device.'
           ) | Set-Content dist/BUILD.txt
           Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 |
