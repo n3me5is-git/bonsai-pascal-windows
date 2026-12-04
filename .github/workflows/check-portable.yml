@@ -1,0 +1,32 @@
+name: Check portable Windows release
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/check-portable.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: pascal-preview-47229839794
+    steps:
+      - name: Inspect PE dependencies in the published archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=bonsai-pascal-unified-preview-win-x64-cuda124-sm61.zip
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name"
+          unzip -Z -1 "$name"
+          unzip -q "$name" -d package
+          {
+            for pe in package/*.exe package/*.dll; do
+              printf '%s: ' "${pe##*/}"
+              objdump -p "$pe" | awk '/DLL Name:/ {print $NF}' | sort -fu | paste -sd, -
+            done
+          } | tee "$GITHUB_STEP_SUMMARY"
