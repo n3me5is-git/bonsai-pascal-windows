@@ -3,6 +3,11 @@ param(
     [string]$ModelDirectory = '.\Models\Embeddings',
     [ValidateSet('cpu','gpu')][string]$Device = 'cpu',
     [ValidateSet('all','gemma','qwen')][string]$Model = 'all',
+    [ValidateSet(1,2,4,8)][int]$BatchSize = 4,
+    [ValidateSet(1,2,4,8)][int]$ParallelSlots = 1,
+    [ValidateRange(1,6)][int]$PassageCopies = 1,
+    [ValidateRange(1,20)][int]$Repeats = 3,
+    [string]$Label = '',
     [int]$Port = 18183
 )
 
@@ -31,7 +36,8 @@ id|title|passage|query
 '@ -Delimiter '|'
 
 $paragraph = 'Il fascicolo contiene una scheda con la versione del documento, il nominativo del referente e le annotazioni della revisione interna. La squadra verifica i dati prima del passaggio al reparto interessato e registra le variazioni nel registro di servizio. Una copia della scheda e disponibile per la consultazione.'
-$corpus = @(foreach ($case in $cases) { "$($case.passage) $paragraph" })
+$padding = (@($paragraph) * $PassageCopies) -join ' '
+$corpus = @(foreach ($case in $cases) { "$($case.passage) $padding" })
 $tests = @(
     @{id='gemma'; file='embeddinggemma-2-Q8_0.gguf'; alias='EmbeddingGemma2'; dims=768},
     @{id='qwen'; file='Qwen3-Embedding-0.6B-Q8_0.gguf'; alias='Qwen3-Embedding-0.6B'; dims=1024}
@@ -53,10 +59,12 @@ foreach ($test in $tests) {
     try { $null = Invoke-RestMethod "$url/health" -TimeoutSec 2; $busy = $true } catch { $busy = $false }
     if ($busy) { throw "Port $Port is already in use" }
 
-    $stem = Join-Path $ModelDirectory ('bench-'+$test.id+'-'+$Device)
+    $stem = Join-Path $ModelDirectory ('bench-'+$test.id+'-'+$Device+$Label)
     $gpuLayers = 0
     if ($Device -eq 'gpu') { $gpuLayers = 99 }
-    $arguments = '--host 127.0.0.1 --port {0} -m "{1}" --alias {2} --embeddings -ngl {3} -t 6 -tb 6 -c 2048 -b 1024 -ub 1024 -np 1' -f $Port, $weights, $test.alias, $gpuLayers
+    $context = [Math]::Max(2048,1024*$ParallelSlots)
+    $batchTokens = [Math]::Max(1024,512*$ParallelSlots)
+    $arguments = '--host 127.0.0.1 --port {0} -m "{1}" --alias {2} --embeddings -ngl {3} -t 6 -tb 6 -c {4} -b {5} -ub {5} -np {6}' -f $Port, $weights, $test.alias, $gpuLayers, $context, $batchTokens, $ParallelSlots
     if ($Device -eq 'cpu') { $arguments += ' --device none' }
     Write-Host ('Loading ' + $test.alias + ' on ' + $Device)
     $process = Start-Process -FilePath $Server -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput ($stem+'.out') -RedirectStandardError ($stem+'.err') -PassThru
@@ -74,15 +82,15 @@ foreach ($test in $tests) {
         $vectors = [Collections.Generic.List[double[]]]::new()
         $times = [Collections.Generic.List[double]]::new()
         $tokens = 0
-        for ($repeat=0; $repeat -lt 3; $repeat++) {
-            for ($offset=0; $offset -lt $formatted.Count; $offset+=4) {
-                $chunk = @($formatted[$offset..($offset+3)] | ForEach-Object { $_ + " Revisione $repeat." })
+        for ($repeat=0; $repeat -lt $Repeats; $repeat++) {
+            for ($offset=0; $offset -lt $formatted.Count; $offset+=$BatchSize) {
+                $chunk = @($formatted[$offset..($offset+$BatchSize-1)] | ForEach-Object { $_ + " Revisione $repeat." })
                 $watch = [Diagnostics.Stopwatch]::StartNew()
                 $result = Request-Embedding $chunk $test.alias
                 $watch.Stop()
                 $times.Add($watch.Elapsed.TotalMilliseconds)
                 $tokens += $result.usage.prompt_tokens
-                if ($result.data.Count -ne 4 -or $result.data[0].embedding.Count -ne $test.dims) { throw 'Unexpected embedding shape' }
+                if ($result.data.Count -ne $BatchSize -or $result.data[0].embedding.Count -ne $test.dims) { throw 'Unexpected embedding shape' }
                 if ($repeat -eq 0) {
                     foreach ($row in ($result.data | Sort-Object index)) { $vectors.Add([double[]]$row.embedding) }
                 }
@@ -112,8 +120,9 @@ foreach ($test in $tests) {
         $seconds = ($times | Measure-Object -Sum).Sum / 1000
         [pscustomobject]@{
             Model=$test.alias; Device=$Device; Threads=6; Dimensions=$test.dims
-            BatchSize=4; Documents=$formatted.Count*3; PromptTokens=$tokens
-            DocumentsPerSecond=[Math]::Round(($formatted.Count*3)/$seconds, 2)
+            BatchSize=$BatchSize; ParallelSlots=$ParallelSlots; PassageCopies=$PassageCopies
+            Documents=$formatted.Count*$Repeats; PromptTokens=$tokens
+            DocumentsPerSecond=[Math]::Round(($formatted.Count*$Repeats)/$seconds, 2)
             InputTokensPerSecond=[Math]::Round($tokens/$seconds, 1)
             QueryCount=$queryMs.Count; P50QueryMs=(Percentile $queryMs 0.5); P95QueryMs=(Percentile $queryMs 0.95)
             Top1=$at1; Top3=$at3
