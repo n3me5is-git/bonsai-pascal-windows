@@ -1,0 +1,560 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -429,9 +429,10 @@
+         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
+         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
+         GGML_TYPE_Q1_0    = 41,
+-        GGML_TYPE_Q2_0    = 42,
+-        // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
+-        // slots above upstream types; type_traits is sized to COUNT (146) with 43..141 unused.
++        GGML_TYPE_Q2_0    = 42,
++        GGML_TYPE_TURBO3_0 = 43, // Rotated 3.5-bit KV cache, CUDA-only.
++        // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
++        // slots above upstream types; type_traits is sized to COUNT (146) with 44..141 unused.
+         GGML_TYPE_PQ2_0 = 142,
+         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
+         GGML_TYPE_PQ1_0  = 144, // Prism-private Q1_0 codec at group 64
+diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
+--- a/ggml/src/ggml-common.h
++++ b/ggml/src/ggml-common.h
+@@ -229,7 +229,22 @@
+     ggml_half m;                   // offset (block min)
+     uint8_t qs[QK_PQ2_0 / 4];     // 2 bits per element
+ } block_pq2_0m;
+-static_assert(sizeof(block_pq2_0m) == 2 * sizeof(ggml_half) + QK_PQ2_0 / 4, "wrong pq2_0m block size/padding");
++static_assert(sizeof(block_pq2_0m) == 2 * sizeof(ggml_half) + QK_PQ2_0 / 4, "wrong pq2_0m block size/padding");
++
++// TurboQuant 3-bit MSE-only: 3-bit PolarQuant indices (no QJL)
++// Storage block size = 32 (matches q4_0 for optimal GPU parallelism)
++// Transform group size = 128 (head_dim, for rotation Gaussianization)
++// Per block: norm(fp16) + 2-bit indices (8 bytes) + 1-bit extra (4 bytes) = 14 bytes per 32 values
++// = 3.5 bits/value → 4.6× compression vs fp16
++// The 3-bit index is split: lower 2 bits in qs[], upper 1 bit in signs[]
++#define QK_TURBO3 32   // Block size 32: matches q4_0 parallelism, graph handles WHT rotation
++#define QK_TURBO3_GROUP 128  // rotation group size = head_dim
++typedef struct {
++    ggml_half  norm;                    //  2 bytes: vector L2 norm (for rescaling)
++    uint8_t    qs[QK_TURBO3 / 4];      //  8 bytes: lower 2-bit indices (4 per byte)
++    uint8_t    signs[QK_TURBO3 / 8];   //  4 bytes: upper 1-bit of 3-bit index (8 per byte)
++} block_turbo3_0;                       // 14 bytes total
++static_assert(sizeof(block_turbo3_0) == sizeof(ggml_half) + QK_TURBO3/4 + QK_TURBO3/8, "wrong turbo3_0 block size/padding");
+ 
+ // PTQ1_0: Prism-private ternary at group size 128. Same base-3 trit packing as
+ // upstream TQ1_0 (type 34) but one fp16 scale per 128 weights instead of per 256.
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -722,7 +722,13 @@
+         .to_float                 = (ggml_to_float_t) dequantize_row_ptq1_0,
+         .from_float_ref           = (ggml_from_float_t) quantize_row_ptq1_0_ref,
+     },
+-    [GGML_TYPE_PQ2_0M] = {
++    [GGML_TYPE_TURBO3_0] = {
++        .type_name                = "turbo3",
++        .blck_size                = QK_TURBO3,
++        .type_size                = sizeof(block_turbo3_0),
++        .is_quantized             = true,
++    },
++    [GGML_TYPE_PQ2_0M] = {
+         .type_name                = "pq2_0m",
+         .blck_size                = QK_PQ2_0,
+         .type_size                = sizeof(block_pq2_0m),
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -311,7 +311,8 @@
+     GGML_TYPE_IQ4_NL,
+     GGML_TYPE_Q5_0,
+     GGML_TYPE_Q5_1,
+-    GGML_TYPE_PQ2_0M,
++    GGML_TYPE_PQ2_0M,
++    GGML_TYPE_TURBO3_0,
+ };
+ 
+ static ggml_type kv_cache_type_from_str(const std::string & s) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4606,7 +4606,19 @@
+         return nullptr;
+     }
+ 
+-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
++    const bool turbo3 = params.type_k == GGML_TYPE_TURBO3_0 || params.type_v == GGML_TYPE_TURBO3_0;
++    if (turbo3) {
++        const bool cuda = model->devices.size() == 1 &&
++            strncmp(ggml_backend_dev_name(model->devices[0].dev), "CUDA", 4) == 0;
++        if (params.type_k != GGML_TYPE_TURBO3_0 || params.type_v != GGML_TYPE_TURBO3_0 ||
++                !cuda || !params.offload_kqv || model->n_gpu_layers() < model->hparams.n_layer_all ||
++                model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++            LLAMA_LOG_ERROR("%s: Turbo3 requires matching K/V types and full offload to one Pascal CUDA device\n", __func__);
++            return nullptr;
++        }
++    }
++
++    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
+             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
+--- a/ggml/src/ggml-cuda/set-rows.cu
++++ b/ggml/src/ggml-cuda/set-rows.cu
+@@ -1,4 +1,5 @@
+-#include "set-rows.cuh"
++#include "set-rows.cuh"
++#include "turbo3-pascal.cuh"
+ #include "cpy-utils.cuh"
+ 
+ typedef void (*set_rows_kernel_t)(const char * src, char * dst);
+@@ -383,7 +384,11 @@
+ }
+ 
+ 
+-void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (dst->type == GGML_TYPE_TURBO3_0) {
++        ggml_cuda_set_rows_turbo3(ctx, dst);
++        return;
++    }
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8110,9 +8110,15 @@
+             }
+         case GGML_OP_GET_ROWS_BACK:
+             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
+-        case GGML_OP_SET_ROWS:
+-            {
+-                return (
++        case GGML_OP_SET_ROWS:
++            {
++                if (op->type == GGML_TYPE_TURBO3_0) {
++                    return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_DP4A &&
++                        op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
++                        op->src[0]->ne[0] % 128 == 0 &&
++                        (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
++                }
++                return (
+                            (
+                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 ||
+                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,4 +1,5 @@
+-#include "common.cuh"
++#include "common.cuh"
++#include "turbo3-pascal.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+@@ -950,8 +951,12 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    ggml_cuda_set_device(ctx.device);
++void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_set_device(ctx.device);
++    if (dst->src[1]->type == GGML_TYPE_TURBO3_0 || dst->src[2]->type == GGML_TYPE_TURBO3_0) {
++        ggml_cuda_turbo3_attention(ctx, dst);
++        return;
++    }
+     const int device = ggml_cuda_get_device();
+     if (ggml_cuda_fattn_pad72_applies(device, ggml_cuda_info().devices[device].cc, dst)) {
+         ggml_cuda_flash_attn_ext_pad72(ctx, dst);
+@@ -972,6 +977,9 @@
+     }
+ }
+ 
+-bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++    if (dst->src[1]->type == GGML_TYPE_TURBO3_0 || dst->src[2]->type == GGML_TYPE_TURBO3_0) {
++        return ggml_cuda_turbo3_attention_supported(device, dst);
++    }
+     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
+diff --git a/ggml/src/ggml-cuda/turbo3-pascal.cuh b/ggml/src/ggml-cuda/turbo3-pascal.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/turbo3-pascal.cuh
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "common.cuh"
++
++bool ggml_cuda_turbo3_attention_supported(int device, const ggml_tensor * dst);
++void ggml_cuda_turbo3_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_set_rows_turbo3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/turbo3-pascal.cu b/ggml/src/ggml-cuda/turbo3-pascal.cu
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/turbo3-pascal.cu
+@@ -0,0 +1,363 @@
++#include "turbo3-pascal.cuh"
++#include "fattn-common.cuh"
++#include "fattn.cuh"
++
++#include <cstring>
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
++// Rotated 3.5-bit KV layout from Buun. The native attention kernel is
++// adapted from joris-sta/llama-cpp-pascal (MIT).
++static __constant__ float d_turbo_wht_s1[128] = {
++    -1, 1, 1,-1,-1, 1,-1, 1,-1,-1, 1, 1, 1, 1, 1, 1, 1,-1, 1,-1, 1,-1,-1, 1, 1, 1,-1, 1, 1,-1,-1,-1,
++    -1, 1, 1,-1, 1, 1,-1, 1,-1, 1, 1,-1,-1, 1,-1, 1, 1, 1, 1,-1,-1,-1,-1,-1, 1,-1, 1, 1, 1, 1,-1, 1,
++    -1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1, 1, 1,-1,-1, 1, 1, 1,-1,-1, 1, 1,-1, 1, 1,-1, 1,-1,
++    -1, 1, 1,-1, 1,-1, 1,-1, 1, 1, 1, 1,-1, 1,-1, 1, 1,-1, 1, 1,-1,-1,-1,-1,-1, 1, 1,-1, 1, 1,-1, 1};
++static __constant__ float d_turbo_wht_s2[128] = {
++     1, 1, 1, 1,-1, 1, 1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1, 1,-1,-1, 1,-1, 1,-1, 1,-1,-1, 1,-1, 1, 1, 1,
++     1, 1,-1,-1,-1, 1,-1,-1,-1,-1,-1,-1, 1, 1, 1,-1, 1,-1, 1, 1, 1,-1,-1, 1,-1,-1,-1,-1,-1,-1, 1, 1,
++     1,-1, 1,-1,-1,-1,-1, 1,-1, 1,-1, 1,-1,-1, 1, 1,-1, 1,-1, 1, 1,-1, 1,-1,-1,-1,-1, 1,-1,-1, 1,-1,
++     1,-1, 1, 1, 1,-1,-1, 1,-1, 1,-1, 1, 1,-1,-1, 1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,-1,-1,-1, 1,-1};
++
++static __constant__ float d_turbo_centroids_3bit_fattn[8] = {
++    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
++     0.021460f,  0.065717f,  0.117832f,  0.190685f,
++};
++static __constant__ float d_turbo3_thresholds[7] = {
++    -0.154259f, -0.091775f, -0.043589f, 0.0f, 0.043589f, 0.091775f, 0.154259f,
++};
++
++static __device__ __forceinline__ float turbo3_rotate(float x, float * shared, bool inverse) {
++    const int lane = threadIdx.x;
++    const float * first = inverse ? d_turbo_wht_s2 : d_turbo_wht_s1;
++    const float * second = inverse ? d_turbo_wht_s1 : d_turbo_wht_s2;
++    shared[lane] = x*first[lane];
++    __syncthreads();
++    for (int step = 1; step < 128; step *= 2) {
++        if (lane < 64) {
++            const int a = (lane / step)*(2*step) + lane % step;
++            const float lo = shared[a], hi = shared[a + step];
++            shared[a] = lo + hi;
++            shared[a + step] = lo - hi;
++        }
++        __syncthreads();
++    }
++    const float rotated = shared[lane]*0.08838834764831845f*second[lane];
++    __syncthreads();
++    return rotated;
++}
++
++template <typename I>
++static __global__ void turbo3_set_rows_kernel(
++        const char * input, const char * indices, char * output,
++        int64_t width, int64_t rows, int64_t heads, int64_t idx1, int64_t idx2,
++        size_t in1, size_t in2, size_t in3, size_t id0, size_t id1, size_t id2,
++        size_t out1, size_t out2, size_t out3) {
++    const int64_t groups = width / 128;
++    const int64_t group = blockIdx.x % groups;
++    const int64_t row = blockIdx.x / groups % rows;
++    const int64_t head = blockIdx.x / (groups*rows) % heads;
++    const int64_t batch = blockIdx.x / (groups*rows*heads);
++    const int64_t target = *reinterpret_cast<const I *>(indices + row*id0 + (head % idx1)*id1 + (batch % idx2)*id2);
++    if (target < 0) {
++        return;
++    }
++
++    auto * blocks = reinterpret_cast<block_turbo3_0 *>(output + target*out1 + head*out2 + batch*out3) + group*4;
++    const auto * src = reinterpret_cast<const float *>(input + row*in1 + head*in2 + batch*in3) + group*128;
++    const int lane = threadIdx.x;
++    __shared__ float values[128];
++    __shared__ uint8_t codes[128];
++    __shared__ float norm;
++    values[lane] = src[lane]*src[lane];
++    __syncthreads();
++    if (lane == 0) {
++        float sum = 0.0f;
++        for (int i = 0; i < 128; ++i) {
++            sum += values[i];
++        }
++        norm = sqrtf(sum);
++    }
++    __syncthreads();
++    const float unit = norm > 1e-10f ? src[lane]/norm : 0.0f;
++    const float r = turbo3_rotate(unit, values, false);
++    uint8_t code = 0;
++    for (int i = 0; i < 7; ++i) {
++        code += r >= d_turbo3_thresholds[i];
++    }
++    codes[lane] = code;
++    const float centroid = d_turbo_centroids_3bit_fattn[code];
++    values[lane] = centroid*centroid;
++    __syncthreads();
++
++    if (lane == 0) {
++        float sum = 0.0f;
++        for (int i = 0; i < 128; ++i) {
++            sum += values[i];
++        }
++        const half scale = __float2half(norm / sqrtf(sum));
++        for (int i = 0; i < 4; ++i) {
++            blocks[i].norm = scale;
++        }
++    }
++    if (lane < 32) {
++        uint8_t packed = 0;
++        for (int i = 0; i < 4; ++i) {
++            packed |= (codes[4*lane + i] & 3) << (2*i);
++        }
++        blocks[lane/8].qs[lane%8] = packed;
++    }
++    if (lane < 16) {
++        uint8_t packed = 0;
++        for (int i = 0; i < 8; ++i) {
++            packed |= (codes[8*lane + i] >> 2) << i;
++        }
++        blocks[lane/4].signs[lane%4] = packed;
++    }
++}
++
++// Pascal register attention: each warp owns a shape-selected group of query
++// heads. K/V are decoded once per warp and shared by those heads. Query columns
++// are independent CUDA blocks, including short resumed prompt suffixes.
++static __device__ __forceinline__ float turbo3_decode_coefficient(const char * row, int j) {
++    const auto & block = reinterpret_cast<const block_turbo3_0 *>(row)[j / QK_TURBO3];
++    const int p = j % QK_TURBO3;
++    const int code = ((block.qs[p/4] >> (2*(p%4))) & 3) | (((block.signs[p/8] >> (p%8)) & 1) << 2);
++    return d_turbo_centroids_3bit_fattn[code] * __half2float(block.norm);
++}
++
++template<int D, int G, int Warps, bool Softcap>
++__launch_bounds__(32*Warps, 2)
++static __global__ void flash_attn_turbo3_register(
++        const char * Q_ptr, const char * K_ptr, const char * V_ptr,
++        const char * mask_ptr, const char * sinks_ptr, const int * KV_max_ptr,
++        float * dst, float2 * dst_meta,
++        const float scale, const float max_bias, const float m0, const float m1,
++        const uint32_t n_head_log2, const float logit_softcap,
++        const int32_t ne00, const uint3 ne01, const int32_t ne02, const int32_t ne03,
++        const int32_t nb01, const int32_t nb02, const int32_t nb03,
++        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
++        const int32_t nb11, const int32_t nb12, const int64_t nb13,
++        const int32_t nb21, const int32_t nb22, const int64_t nb23,
++        const int32_t ne31, const int32_t ne32, const int32_t ne33,
++        const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++    GGML_UNUSED_VARS(KV_max_ptr,max_bias,m0,m1,n_head_log2,ne00,ne03,ne10,ne13,ne31,ne32,ne33,nb32);
++    const int lane = threadIdx.x, warp = threadIdx.y, column = blockIdx.x;
++    constexpr int J = D/32;
++    const int groups = ne02/G, seq = blockIdx.z/groups, head0 = (blockIdx.z%groups)*G;
++    const int kv_head = head0/(ne02/ne12);
++    const char * kr = K_ptr + int64_t(seq)*nb13 + kv_head*nb12;
++    const char * vr = V_ptr + int64_t(seq)*nb23 + kv_head*nb22;
++    const half * mask = reinterpret_cast<const half *>(mask_ptr + int64_t(seq)*nb33 + int64_t(column)*nb31);
++    float query[G][J], output[G][J] = {};
++    float maximum[G];
++    float denominator[G] = {};
++#pragma unroll
++    for (int h = 0; h < G; ++h) {
++        maximum[h] = -INFINITY;
++        const float * qp = reinterpret_cast<const float *>(Q_ptr + int64_t(seq)*nb03 + (head0+h)*nb02 + int64_t(column)*nb01);
++#pragma unroll
++        for (int j = 0; j < J; ++j) query[h][j] = qp[lane+32*j];
++    }
++    for (int pos = blockIdx.y*Warps+warp; pos < ne11; pos += gridDim.y*Warps) {
++        const float mask_value = __half2float(mask[pos]);
++        if (mask_value == -INFINITY) continue;
++        float key[J], value[J];
++#pragma unroll
++        for (int j = 0; j < J; ++j) {
++            key[j] = turbo3_decode_coefficient(kr + int64_t(pos)*nb11,lane+32*j);
++            value[j] = turbo3_decode_coefficient(vr + int64_t(pos)*nb21,lane+32*j);
++        }
++#pragma unroll
++        for (int h = 0; h < G; ++h) {
++            float score = 0;
++#pragma unroll
++            for (int j = 0; j < J; ++j) score = fmaf(query[h][j],key[j],score);
++#pragma unroll
++            for (int offset = 16; offset > 0; offset /= 2) score += __shfl_xor_sync(0xffffffffu,score,offset);
++            score *= scale;
++            if constexpr (Softcap) score = logit_softcap*tanhf(score);
++            score += mask_value;
++            const float next = fmaxf(maximum[h],score);
++            const float rescale = next > maximum[h] ? expf(maximum[h]-next) : 1.0f;
++            const float weight = expf(score-next);
++            maximum[h] = next;
++            denominator[h] = fmaf(denominator[h],rescale,weight);
++#pragma unroll
++            for (int j = 0; j < J; ++j) output[h][j] = fmaf(value[j],weight,output[h][j]*rescale);
++        }
++    }
++    __shared__ float maxima[Warps][G], sums[Warps][G];
++    __shared__ float partial[Warps][G][D];
++#pragma unroll
++    for (int h = 0; h < G; ++h) {
++        if (lane == 0) { maxima[warp][h] = maximum[h]; sums[warp][h] = denominator[h]; }
++#pragma unroll
++        for (int j = 0; j < J; ++j) partial[warp][h][lane+32*j] = output[h][j];
++    }
++    __syncthreads();
++    // Warps write distinct query heads after the CTA-wide merge.
++    for (int h = warp; h < G; h += Warps) {
++        float top = -INFINITY;
++#pragma unroll
++        for (int w = 0; w < Warps; ++w) top = fmaxf(top,maxima[w][h]);
++        const float sink = sinks_ptr && blockIdx.y == 0 ? reinterpret_cast<const float *>(sinks_ptr)[head0+h] : -INFINITY;
++        top = fmaxf(top,sink);
++        float sum = sink != -INFINITY ? expf(sink-top) : 0;
++        float combined[J] = {};
++#pragma unroll
++        for (int w = 0; w < Warps; ++w) {
++            const float weight = sums[w][h] > 0 ? expf(maxima[w][h]-top) : 0;
++            sum += sums[w][h]*weight;
++#pragma unroll
++            for (int j = 0; j < J; ++j) combined[j] = fmaf(partial[w][h][lane+32*j],weight,combined[j]);
++        }
++        const int row = ((seq*int(ne01.z)+column)*ne02 + head0+h)*gridDim.y + blockIdx.y;
++        const float normalize = gridDim.y == 1 && sum > 0 ? 1.0f/sum : 1.0f;
++#pragma unroll
++        for (int j = 0; j < J; ++j) dst[row*D+lane+32*j] = combined[j]*normalize;
++        if (gridDim.y > 1 && lane == 0) dst_meta[row] = make_float2(top,sum);
++    }
++}
++
++static __global__ void turbo3_wht_tensor(const char * src, float * dst, int64_t dim, int64_t rows,
++                                       int64_t heads, size_t nb1, size_t nb2, size_t nb3, bool inverse) {
++    const int64_t groups = dim / 128;
++    const int64_t group = blockIdx.x % groups;
++    const int64_t row = blockIdx.x / groups;
++    const auto * input = reinterpret_cast<const float *>(src + (row % rows)*nb1 +
++            (row / rows % heads)*nb2 + (row / (rows*heads))*nb3) + group*128;
++    __shared__ float shared[128];
++    dst[128*int64_t(blockIdx.x) + threadIdx.x] = turbo3_rotate(input[threadIdx.x], shared, inverse);
++}
++
++static __global__ void turbo3_expand_fp16(const char * src, half * dst, int64_t dim, int64_t rows,
++                                        int64_t heads, int64_t count, size_t nb1, size_t nb2, size_t nb3) {
++    const int64_t i = blockIdx.x*int64_t(blockDim.x) + threadIdx.x;
++    if (i >= count) {
++        return;
++    }
++    const int64_t row = i / dim;
++    const char * input = src + (row % rows)*nb1 + (row / rows % heads)*nb2 + (row / (rows*heads))*nb3;
++    dst[i] = __float2half(turbo3_decode_coefficient(input, int(i % dim)));
++}
++
++static ggml_tensor turbo3_contiguous_view(const ggml_tensor * src, ggml_type type, void * data) {
++    ggml_tensor result = *src;
++    result.type = type;
++    result.data = data;
++    result.view_src = nullptr;
++    result.view_offs = 0;
++    result.nb[0] = ggml_type_size(type);
++    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
++        result.nb[axis] = result.nb[axis - 1]*size_t(result.ne[axis - 1]);
++    }
++    return result;
++}
++
++template <int D, int G>
++static void turbo3_launch_register(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool softcap) {
++    fattn_kernel_t kernel = softcap ? flash_attn_turbo3_register<D, G, 4, true> :
++                                     flash_attn_turbo3_register<D, G, 4, false>;
++    launch_fattn<D, 1, G>(ctx, dst, kernel, 4, 0, 32, false, false, false, false, 32);
++}
++
++template <int D>
++static void turbo3_launch_group(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int ratio, bool softcap) {
++    if (ratio % 3 == 0) {
++        turbo3_launch_register<D, 3>(ctx, dst, softcap);
++    } else if (ratio % 2 == 0) {
++        turbo3_launch_register<D, 2>(ctx, dst, softcap);
++    } else {
++        turbo3_launch_register<D, 1>(ctx, dst, softcap);
++    }
++}
++
++bool ggml_cuda_turbo3_attention_supported(int device, const ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DP4A &&
++        q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
++        k->type == GGML_TYPE_TURBO3_0 && v->type == GGML_TYPE_TURBO3_0 &&
++        (q->ne[0] == 128 || q->ne[0] == 256) && q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0] &&
++        q->nb[0] == sizeof(float) && k->nb[0] == sizeof(block_turbo3_0) && v->nb[0] == sizeof(block_turbo3_0) &&
++        k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2] && k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 &&
++        q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
++        mask && mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && mask->ne[2] == 1;
++}
++
++void ggml_cuda_turbo3_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_ASSERT(ggml_cuda_turbo3_attention_supported(ctx.device, dst));
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto stream = ctx.stream();
++    ggml_cuda_pool_alloc<float> query(ctx.pool(), ggml_nelements(q));
++    ggml_tensor qrot = turbo3_contiguous_view(q, GGML_TYPE_F32, query.ptr);
++    turbo3_wht_tensor<<<ggml_nelements(q)/128, 128, 0, stream>>>(
++        static_cast<const char *>(q->data), query.ptr, q->ne[0], q->ne[1], q->ne[2], q->nb[1], q->nb[2], q->nb[3], false);
++
++    ggml_tensor node = *dst;
++    node.src[0] = &qrot;
++    float bias = 0.0f, softcap = 0.0f;
++    memcpy(&bias, dst->op_params + 1, sizeof(bias));
++    memcpy(&softcap, dst->op_params + 2, sizeof(softcap));
++    if (q->ne[1] <= 4 && bias == 0.0f) {
++        const int ratio = q->ne[2]/k->ne[2];
++        if (q->ne[0] == 128) {
++            turbo3_launch_group<128>(ctx, &node, ratio, softcap != 0.0f);
++        } else {
++            turbo3_launch_group<256>(ctx, &node, ratio, softcap != 0.0f);
++        }
++    } else {
++        // For larger prefill batches, reuse PrismML's F16 Flash Attention.
++        // Expansion is temporary and stays in the rotated basis.
++        ggml_cuda_pool_alloc<half> expanded_k(ctx.pool(), ggml_nelements(k));
++        ggml_cuda_pool_alloc<half> expanded_v(ctx.pool(), ggml_nelements(v));
++        auto expand = [&](const ggml_tensor * src, half * out) {
++            const int64_t count = ggml_nelements(src);
++            turbo3_expand_fp16<<<(count + 255)/256, 256, 0, stream>>>(
++                static_cast<const char *>(src->data), out, src->ne[0], src->ne[1], src->ne[2], count,
++                src->nb[1], src->nb[2], src->nb[3]);
++            return turbo3_contiguous_view(src, GGML_TYPE_F16, out);
++        };
++        ggml_tensor k_f16 = expand(k, expanded_k.ptr);
++        ggml_tensor v_f16 = expand(v, expanded_v.ptr);
++        node.src[1] = &k_f16;
++        node.src[2] = &v_f16;
++        ggml_cuda_flash_attn_ext(ctx, &node);
++    }
++    turbo3_wht_tensor<<<ggml_nelements(dst)/128, 128, 0, stream>>>(
++        static_cast<const char *>(dst->data), static_cast<float *>(dst->data),
++        dst->ne[0], dst->ne[1], dst->ne[2], dst->nb[1], dst->nb[2], dst->nb[3], true);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void ggml_cuda_set_rows_turbo3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * x = dst->src[0];
++    const auto * i = dst->src[1];
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] % 128 == 0);
++    const int64_t groups = ggml_nelements(x) / 128;
++    if (groups == 0) {
++        return;
++    }
++    const auto fn = i->type == GGML_TYPE_I64 ? turbo3_set_rows_kernel<int64_t> : turbo3_set_rows_kernel<int32_t>;
++    ggml_cuda_kernel_launch(fn, ggml_cuda_kernel_launch_params(dim3(groups), dim3(128), 0, ctx.stream()),
++        static_cast<const char *>(x->data), static_cast<const char *>(i->data), static_cast<char *>(dst->data),
++        x->ne[0], x->ne[1], x->ne[2], i->ne[1], i->ne[2], x->nb[1], x->nb[2], x->nb[3],
++        i->nb[0], i->nb[1], i->nb[2], dst->nb[1], dst->nb[2], dst->nb[3]);
++    CUDA_CHECK(cudaGetLastError());
++}
++#else
++bool ggml_cuda_turbo3_attention_supported(int, const ggml_tensor *) {
++    return false;
++}
++void ggml_cuda_turbo3_attention(ggml_backend_cuda_context &, ggml_tensor *) {
++    GGML_ABORT("Turbo3 requires NVIDIA CUDA");
++}
++void ggml_cuda_set_rows_turbo3(ggml_backend_cuda_context &, ggml_tensor *) {
++    GGML_ABORT("Turbo3 requires NVIDIA CUDA");
++}
++#endif
