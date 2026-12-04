@@ -1,0 +1,41 @@
+name: Repack PolyStrata Pascal benchmark
+on:
+  push:
+    branches: [polystrata-pascal-bench]
+    paths: [.github/workflows/repack-polystrata-pascal.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch compiled Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: polystrata-win-x64-cuda124-sm61
+          run-id: 47424318394
+          github-token: ${{ github.token }}
+          path: original
+      - name: Assemble executable package and CUDA libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir launcher libraries
+          find original -type f -print
+          find original -type f -name 'strata-poly.exe' -exec cp -- '{}' launcher/ \;
+          find original -type f \( -iname 'strata*.dll' -o -iname 'ggml*.dll' -o -iname '*.json' -o -iname 'license*' -o -iname 'readme*' \) -exec cp -- '{}' launcher/ \;
+          find original -type f -iname '*.dll' ! -iname 'strata*.dll' ! -iname 'ggml*.dll' -exec cp -- '{}' libraries/ \;
+          test -s launcher/strata-poly.exe
+          ( cd launcher && sha256sum ./* > SHA256SUMS )
+          ( cd libraries && sha256sum ./* > SHA256SUMS )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polystrata-pascal-engine-only
+          path: launcher/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polystrata-pascal-cuda-libraries
+          path: libraries/
+          if-no-files-found: error
