@@ -5,10 +5,12 @@ on:
   push:
     branches:
       - prism-pascal
+      - prism-pascal-turbo3
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
       - patches/prism-gdn-sm61.patch
+      - patches/prism-turbo3-sm61.patch
       - scripts/start-prism-pascal.ps1
       - scripts/complete-windows-runtime.ps1
 
@@ -48,6 +50,10 @@ jobs:
           [IO.File]::WriteAllText($gdnPatch, [IO.File]::ReadAllText($gdnPatch).Replace("`r`n", "`n"))
           git -C source apply --check $gdnPatch
           git -C source apply $gdnPatch
+          $turbo3Patch = (Resolve-Path -LiteralPath 'patches/prism-turbo3-sm61.patch').ProviderPath
+          [IO.File]::WriteAllText($turbo3Patch, [IO.File]::ReadAllText($turbo3Patch).Replace("`r`n", "`n"))
+          git -C source apply --check $turbo3Patch
+          git -C source apply $turbo3Patch
           git -C source diff --check
           git -C source diff --stat
 
@@ -78,7 +84,7 @@ jobs:
           set "CUDA_PATH=%CUDA_ROOT%"
           set "PATH=%CUDA_ROOT%\bin;%PATH%"
           cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_ROOT%\bin\nvcc.exe" -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF || exit /b 1
-          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj --parallel 2 || exit /b 1
+          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj --parallel 2 || exit /b 1
           cmake --build build --target llama-server llama-bench --parallel 4 || exit /b 1
 
       - name: Verify native CUDA code and package
