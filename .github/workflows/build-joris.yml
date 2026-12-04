@@ -127,6 +127,7 @@ jobs:
             if (-not $libraries -and -not $pattern.Contains('*')) { throw "CUDA library missing: $pattern" }
             $libraries | Copy-Item -Destination dist
           }
+          ./scripts/complete-windows-runtime.ps1 -Bundle dist
           @("Profile: $env:BUILD_PROFILE", "Source: $env:SOURCE_REV", "Joris patches: $env:PATCH_REV", 'CUDA: 12.4.1, native sm_61', 'GPU inference has not been tested on this runner.') | Set-Content dist/BUILD.txt
           Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Set-Content dist/SHA256SUMS.txt
 
