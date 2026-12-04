@@ -6,12 +6,15 @@ on:
     branches:
       - prism-pascal
       - prism-pascal-turbo3
+      - prism-pascal-profiles
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
       - patches/prism-gdn-sm61.patch
       - patches/prism-turbo3-sm61.patch
+      - patches/prism-profile-options.patch
       - scripts/start-prism-pascal.ps1
+      - scripts/models.example.ini
       - scripts/complete-windows-runtime.ps1
 
 permissions:
@@ -26,7 +29,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      SOURCE_REV: 9470eb93d407b2f6457b18b5910e84c95a0bb041
+      SOURCE_REV: f70247610e588c7f843349f769c9a6fe7f683695
       CUDA_ROOT: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4
     defaults:
       run:
@@ -54,6 +57,10 @@ jobs:
           [IO.File]::WriteAllText($turbo3Patch, [IO.File]::ReadAllText($turbo3Patch).Replace("`r`n", "`n"))
           git -C source apply --check $turbo3Patch
           git -C source apply $turbo3Patch
+          $profilePatch = (Resolve-Path -LiteralPath 'patches/prism-profile-options.patch').ProviderPath
+          [IO.File]::WriteAllText($profilePatch, [IO.File]::ReadAllText($profilePatch).Replace("`r`n", "`n"))
+          git -C source apply --check $profilePatch
+          git -C source apply $profilePatch
           git -C source diff --check
           git -C source diff --stat
 
@@ -102,8 +109,12 @@ jobs:
             if (-not $libraries -and -not $pattern.Contains('*')) { throw "CUDA library missing: $pattern" }
             $libraries | Copy-Item -Destination dist
           }
-          Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1 -Destination dist
+          Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
+          $help = & (Join-Path $PWD 'dist\llama-server.exe') --help | Out-String
+          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill') {
+            if (!$help.Contains($option)) { throw "Missing server option $option" }
+          }
           @(
             "PrismML source: $env:SOURCE_REV"
             "Package commit: $env:GITHUB_SHA"

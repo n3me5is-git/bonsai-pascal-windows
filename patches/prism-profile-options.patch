@@ -1,0 +1,156 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -471,7 +471,20 @@
+ 
+ struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
+ 
++// Empty fields keep the backend's existing defaults and environment overrides.
++struct common_params_pascal_profile {
++    std::string fusion;
++    std::string ptq1_mmq;
++    std::string gdn_chunk;
++    std::string graphs;
++    std::string fast_copy;
++    std::string concat_tile;
++    std::string mtp_prefill;
++};
++
+ struct common_params {
++    common_params_pascal_profile pascal_profile;
++
+     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
+     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
+     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -27,6 +27,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdarg>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <list>
+@@ -1290,6 +1291,48 @@
+ }
+ #endif
+ 
++// A router preset becomes argv for its own model process. Apply backend
++// overrides here, after argument parsing and before the process loads a model.
++static void set_pascal_profile_env(const char * name, const char * value) {
++#ifdef _WIN32
++    const int result = _putenv_s(name, value ? value : "");
++#else
++    const int result = value ? setenv(name, value, 1) : unsetenv(name);
++#endif
++    if (result != 0) {
++        throw std::runtime_error(std::string("could not set backend option ") + name);
++    }
++}
++
++static void apply_pascal_profile(const common_params_pascal_profile & profile) {
++    if (!profile.fusion.empty()) {
++        set_pascal_profile_env("GGML_CUDA_DISABLE_FUSION", profile.fusion == "off" ? "1" : nullptr);
++        const bool disable_matvec = profile.fusion == "matvec-off" || profile.fusion == "ptq1-off";
++        set_pascal_profile_env("GGML_CUDA_MATVEC_FUSION_POLICY", disable_matvec ? profile.fusion.c_str() : nullptr);
++    }
++    if (!profile.ptq1_mmq.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_PTQ1_MMQ", profile.ptq1_mmq == "on" ? "1" : nullptr);
++    }
++    if (!profile.gdn_chunk.empty()) {
++        set_pascal_profile_env("GGML_CUDA_GDN_PASCAL_CHUNK", profile.gdn_chunk.c_str());
++    }
++    if (!profile.graphs.empty()) {
++        const bool force_pascal = profile.graphs == "decode" || profile.graphs == "force";
++        set_pascal_profile_env("GGML_CUDA_PASCAL_GRAPHS", force_pascal ? profile.graphs.c_str() : nullptr);
++        set_pascal_profile_env("GGML_CUDA_DISABLE_GRAPHS", profile.graphs == "off" ? "1" : nullptr);
++    }
++    if (!profile.fast_copy.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_FAST_CPY", profile.fast_copy == "on" ? "1" : "0");
++    }
++    if (!profile.concat_tile.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_DISABLE_CONCAT_TILE", profile.concat_tile == "off" ? "1" : nullptr);
++    }
++    if (!profile.mtp_prefill.empty()) {
++        set_pascal_profile_env("LLAMA_MTP_PREFILL_LEAN", profile.mtp_prefill == "lean" ? "1" : nullptr);
++        set_pascal_profile_env("LLAMA_MTP_KV_ONLY", profile.mtp_prefill == "kv-only" || profile.mtp_prefill == "lean" ? "1" : nullptr);
++    }
++}
++
+ bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
+ #ifdef _WIN32
+     auto utf8 = make_utf8_argv();
+@@ -1319,6 +1362,7 @@
+             common_params_print_completion(ctx_arg);
+             exit(0);
+         }
++        apply_pascal_profile(params.pascal_profile);
+         params.lr.init();
+     } catch (const std::invalid_argument & ex) {
+         fprintf(stderr, "%s\n", ex.what());
+@@ -3712,6 +3756,34 @@
+             }
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    const auto add_pascal_profile_option = [&](const char * name, const char * help,
++            std::string common_params_pascal_profile::* field, std::vector<std::string> choices) {
++        add_opt(common_arg(
++            {name}, "MODE", help,
++            [name, field, choices = std::move(choices)](common_params & params, const std::string & value) {
++                if (std::find(choices.begin(), choices.end(), value) == choices.end()) {
++                    throw std::invalid_argument(std::string("invalid value for ") + name + ": " + value);
++                }
++                params.pascal_profile.*field = value;
++            }
++        ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    };
++
++    add_pascal_profile_option("--cuda-fusion", "CUDA fusion policy: auto, off, matvec-off, ptq1-off",
++        &common_params_pascal_profile::fusion, {"auto", "off", "matvec-off", "ptq1-off"});
++    add_pascal_profile_option("--cuda-pascal-ptq1-mmq", "Pascal PTQ1_0 DP4A prefill: on, off",
++        &common_params_pascal_profile::ptq1_mmq, {"on", "off"});
++    add_pascal_profile_option("--cuda-pascal-gdn-chunk", "Pascal GDN prefill chunk size: off, 16, 32",
++        &common_params_pascal_profile::gdn_chunk, {"off", "16", "32"});
++    add_pascal_profile_option("--cuda-pascal-graphs", "CUDA graphs policy: auto, off, decode, force",
++        &common_params_pascal_profile::graphs, {"auto", "off", "decode", "force"});
++    add_pascal_profile_option("--cuda-pascal-fast-copy", "Pascal aligned CUDA copy path: on, off",
++        &common_params_pascal_profile::fast_copy, {"on", "off"});
++    add_pascal_profile_option("--cuda-pascal-concat-tile", "Pascal tiled CUDA concat path: on, off",
++        &common_params_pascal_profile::concat_tile, {"on", "off"});
++    add_pascal_profile_option("--mtp-prefill", "MTP prompt catch-up: default, kv-only, lean",
++        &common_params_pascal_profile::mtp_prefill, {"default", "kv-only", "lean"});
++
+     add_opt(common_arg(
+         {"--models-dir"}, "PATH",
+         "directory containing models for the router server (default: disabled)",
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1852,7 +1852,17 @@
+     return true;
+ }
+ 
++static bool ggml_cuda_matvec_fusion_disabled(enum ggml_type weight_type) {
++    static const char * policy = std::getenv("GGML_CUDA_MATVEC_FUSION_POLICY");
++    return policy && (std::strcmp(policy, "matvec-off") == 0 ||
++        (weight_type == GGML_TYPE_PTQ1_0 && std::strcmp(policy, "ptq1-off") == 0));
++}
++
+ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
++    if (ggml_cuda_matvec_fusion_disabled(tensor->src[0]->type)) {
++        return false;
++    }
++
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+@@ -1881,6 +1891,10 @@
+ }
+ 
+ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++    if (ggml_cuda_matvec_fusion_disabled(tensor->src[0]->type)) {
++        return false;
++    }
++
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;

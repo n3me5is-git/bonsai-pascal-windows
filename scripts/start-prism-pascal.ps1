@@ -8,8 +8,13 @@ param(
     [ValidateSet('off','16','32')][string]$GdnChunk = 'off',
     [ValidateSet('q4_0','q8_0','turbo3','f16')][string]$Cache = 'q4_0',
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
+    [string]$DraftModel,
+    [ValidateRange(0, 262144)][int]$DraftWindow,
+    [ValidateSet('default','kv-only','lean')][string]$MtpPrefill,
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(0, 32)][int]$Checkpoints,
+    [ValidateRange(0, 262144)][int]$CheckpointMinStep,
+    [ValidateSet('auto','off','matvec-off','ptq1-off')][string]$CudaFusion,
     [ValidateSet('auto','off','decode','force')][string]$CudaGraphs = 'auto',
     [switch]$FastCopy,
     [switch]$DisableConcatTile,
@@ -17,13 +22,23 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DraftTokens -eq 0 -and ($DraftModel -or $PSBoundParameters.ContainsKey('DraftWindow') -or $MtpPrefill)) {
+    throw 'DraftModel, DraftWindow and MtpPrefill require DraftTokens greater than zero.'
+}
 $serverPath = (Resolve-Path -LiteralPath $Server).ProviderPath
 $modelPath = (Resolve-Path -LiteralPath $Model).ProviderPath
 $arguments = @(
     '-m', $modelPath, '-ngl', '99', '-c', "$Context", '-b', "$MicroBatch", '-ub', "$MicroBatch",
     '-fa', 'on', '-np', '1', '-ctk', $Cache, '-ctv', $Cache,
-    '--jinja', '--host', '127.0.0.1', '--port', "$Port"
+    '--jinja', '--host', '127.0.0.1', '--port', "$Port",
+    '--cuda-pascal-gdn-chunk', $GdnChunk, '--cuda-pascal-graphs', $CudaGraphs,
+    '--cuda-pascal-ptq1-mmq', $(if ($Ptq1Mmq) { 'on' } else { 'off' }),
+    '--cuda-pascal-fast-copy', $(if ($FastCopy) { 'on' } else { 'off' }),
+    '--cuda-pascal-concat-tile', $(if ($DisableConcatTile) { 'off' } else { 'on' })
 )
+if ($CudaFusion) {
+    $arguments += @('--cuda-fusion', $CudaFusion)
+}
 if ($VisionProjector) {
     $arguments += @('--mmproj', (Resolve-Path -LiteralPath $VisionProjector).ProviderPath)
 }
@@ -33,8 +48,20 @@ if ($PSBoundParameters.ContainsKey('HostCacheMiB')) {
 if ($PSBoundParameters.ContainsKey('Checkpoints')) {
     $arguments += @('--ctx-checkpoints', "$Checkpoints")
 }
+if ($PSBoundParameters.ContainsKey('CheckpointMinStep')) {
+    $arguments += @('--checkpoint-min-step', "$CheckpointMinStep")
+}
 if ($DraftTokens -gt 0) {
     $arguments += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$DraftTokens")
+    if ($DraftModel) {
+        $arguments += @('--model-draft', (Resolve-Path -LiteralPath $DraftModel).ProviderPath)
+    }
+    if ($PSBoundParameters.ContainsKey('DraftWindow')) {
+        $arguments += @('--spec-draft-window', "$DraftWindow")
+    }
+    if ($MtpPrefill) {
+        $arguments += @('--mtp-prefill', $MtpPrefill)
+    }
     if ($Cache -eq 'turbo3') {
         $arguments += @('-ctkd', 'q4_0', '-ctvd', 'q4_0')
     }
@@ -42,29 +69,5 @@ if ($DraftTokens -gt 0) {
     $arguments += @('--spec-type', 'none')
 }
 
-$environment = @{
-    GGML_CUDA_GDN_PASCAL_CHUNK = $GdnChunk
-    GGML_CUDA_PASCAL_PTQ1_MMQ = $(if ($Ptq1Mmq) { '1' } else { [NullString]::Value })
-    GGML_CUDA_PASCAL_GRAPHS = $(if ($CudaGraphs -in 'decode','force') { $CudaGraphs } else { [NullString]::Value })
-    GGML_CUDA_DISABLE_GRAPHS = $(if ($CudaGraphs -eq 'off') { '1' } else { [NullString]::Value })
-    GGML_CUDA_PASCAL_FAST_CPY = [string][int]$FastCopy.IsPresent
-    GGML_CUDA_PASCAL_DISABLE_CONCAT_TILE = $(if ($DisableConcatTile) { '1' } else { [NullString]::Value })
-}
-$previous = @{}
-foreach ($name in $environment.Keys) {
-    $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-}
-try {
-    foreach ($name in $environment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
-    }
-    Write-Host "PrismML; Ptq1Mmq=$Ptq1Mmq; GdnChunk=$GdnChunk; Cache=$Cache; Draft=$DraftTokens; Context=$Context; CudaGraphs=$CudaGraphs; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
-    & $serverPath @arguments
-    if ($LASTEXITCODE -ne 0) { throw "llama-server exited with code $LASTEXITCODE." }
-} finally {
-    foreach ($name in $previous.Keys) {
-        $value = $previous[$name]
-        if ($null -eq $value) { $value = [NullString]::Value }
-        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
-    }
-}
+& $serverPath @arguments
+if ($LASTEXITCODE -ne 0) { throw "llama-server exited with code $LASTEXITCODE." }
