@@ -1,0 +1,105 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3513,7 +3513,7 @@
+         const char * b1 = b0 + ggml_nbytes(b);
+         return a0 < b1 && b0 < a1;
+     };
+-    const bool out_aliases_in = overlaps(x, mm) || (signs && overlaps(signs, mm));
++    bool out_aliases_in = overlaps(x, mm) || (signs && overlaps(signs, mm));
+ 
+     // x is only known to be contiguous with the same element count as the consumers' src1 [K, ncols];
+     // in the unsigned pattern it is the [n, rows] reshape
+@@ -3551,6 +3551,24 @@
+             ctx.fwht_q8().set(u.aliases[a], e);
+         }
+         return consumed;
++    }
++    // Keep quantized rows outside a reused F32 block when the two-column
++    // gate/up kernel writes its GLU result while still reading those rows.
++    if (!out_aliases_in && u.wtype == GGML_TYPE_PTQ1_0 && u.ncols == 2) {
++        const auto aliases_end = u.aliases + u.n_aliases;
++        for (int j = i_mm + 1; j + 2 < cgraph->n_nodes; ++j) {
++            const auto * gate = cgraph->nodes[j];
++            const auto * up = cgraph->nodes[j + 1];
++            const auto * glu = cgraph->nodes[j + 2];
++            if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
++                    gate->src[1] != up->src[1] || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) ||
++                    std::find(u.aliases, aliases_end, up->src[1]) == aliases_end || !overlaps(glu, mm) ||
++                    !ggml_cuda_ptq1_pascal_can_fuse_2col(up->src[0], up)) {
++                continue;
++            }
++            out_aliases_in = true;
++            break;
++        }
+     }
+     const int64_t K     = u.K;
+     const int64_t ncols = u.ncols;
+@@ -4393,7 +4411,8 @@
+                                                  const int *         out_nodes,
+                                                  const int           out_count,
+                                                  const bool          is_topk_moe = false,
+-                                                 const bool          allow_exact_alias = false) {
++                                                 const bool          allow_exact_alias = false,
++                                                 const ggml_tensor * pooled_matvec_input = nullptr) {
+     // An exact alias is a destination that shares the base pointer, type and
+     // contiguous layout of a source, i.e. element k of the destination is
+     // element k of the source. Fusions whose kernels are elementwise within the
+@@ -4441,6 +4460,10 @@
+                 }
+ 
+                 if (nodes_overlap(dst, src) && !is_exact_alias(dst, src)) {
++                    // The gate/up kernels only read the separately allocated q8_1 rows.
++                    if (src == pooled_matvec_input && src_idx == 1 && cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
++                        continue;
++                    }
+                     bool found = false;
+ 
+                     for (int k = node_idx; k < j; ++k) {
+@@ -4669,7 +4692,8 @@
+ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                                int                                       node_idx,
+                                std::initializer_list<enum ggml_op>       ops,
+-                               std::initializer_list<enum ggml_unary_op> unary_ops) {
++                               std::initializer_list<enum ggml_unary_op> unary_ops,
++                               const ggml_cuda_fwht_q8_context * fwht_q8 = nullptr) {
+ #ifndef NDEBUG
+     const size_t num_unary = std::count(ops.begin(), ops.end(), GGML_OP_UNARY);
+     GGML_ASSERT(unary_ops.size() == num_unary);
+@@ -4708,7 +4732,18 @@
+ 
+         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+             int out_nodes[] = { node_idx + 2 };
+-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
++            const ggml_tensor * pooled_input = nullptr;
++            if (fwht_q8 && ffn_up->src[1] == ffn_gate->src[1] &&
++                    ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up, true) &&
++                    ggml_cuda_ptq1_pascal_can_fuse_2col(ffn_up->src[0], ffn_up)) {
++                const ggml_tensor * input = ffn_up->src[1];
++                const auto * rows = fwht_q8->find(input);
++                if (rows && rows->data != input->data) {
++                    pooled_input = input;
++                }
++            }
++            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1,
++                    false, false, pooled_input);
+         }
+     }
+ 
+@@ -6316,7 +6351,7 @@
+                 fused_node_count  = 5;
+                 break;
+             }
+-        } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
++        } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {}, &cuda_ctx->fwht_q8())) {
+             ggml_tensor * glu  = cgraph->nodes[i + 2];
+             ggml_tensor * gate = glu->src[0];
+             ggml_tensor * up   = glu->src[1];
+@@ -6344,7 +6379,7 @@
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate      = gate->src[0];
+                 fusion_data.glu_op    = ggml_get_glu_op(glu);

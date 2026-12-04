@@ -10,6 +10,10 @@ Copy `models.example.ini` to `models.ini` and update the GGUF paths. Start the s
 
 Send the section name as `model` in a request to the OpenAI-compatible API. The router loads the requested model on demand and keeps one model process loaded at a time.
 
+Use `bonsai-24k` (24,576 tokens) as the gateway's default. Clients can explicitly select `bonsai-16k` (16,384), `bonsai-32k` (32,768), or `bonsai-64k` (65,536). When calling the PrismML router directly, send `"model": "bonsai-24k"` to select the default profile. All four presets share the same GGUF files, use Turbo3 for the target KV cache and enable on-demand GPU vision with CPU fallback. Keep a conversation on the same profile to preserve its warm prefix.
+
+Select `bonsai-9b` for the PQ2_0 model with its integrated three-token MTP drafter, or `gemma-e4b` for Gemma Q4_K_M with its separate two-token MTP drafter. Both use the tested 20,480-token context and have on-demand GPU vision enabled.
+
 | INI key | Values |
 | --- | --- |
 | `cuda-fusion` | `auto` uses normal CUDA fusion policy. `off` disables the backend's general fusion checks. `matvec-off` disables the float and quantized matvec fusion checks. `ptq1-off` disables just the PTQ1_0 quantized matvec fusion check. |
