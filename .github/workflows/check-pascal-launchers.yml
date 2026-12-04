@@ -24,14 +24,14 @@ jobs:
           $stub = Join-Path $env:RUNNER_TEMP 'record-server-args.ps1'
           $model = Join-Path $env:RUNNER_TEMP 'test.gguf'
           @'
-          ConvertTo-Json -InputObject @($args) -Compress
+          ConvertTo-Json -InputObject @{ argv = @($args) } -Compress
           exit 0
           '@ | Set-Content -LiteralPath $stub -Encoding Ascii
           New-Item -ItemType File -Path $model | Out-Null
           foreach ($script in 'scripts/start-joris.ps1', 'scripts/start-prism-pascal.ps1') {
               foreach ($draft in 0, 3) {
                   $json = & $script -Server $stub -Model $model -DraftTokens $draft
-                  $argv = @(ConvertFrom-Json -InputObject $json)
+                  $argv = (ConvertFrom-Json -InputObject $json).argv
                   $specIndex = [Array]::IndexOf($argv, '--spec-type')
                   $expected = if ($draft -eq 0) { 'none' } else { 'draft-mtp' }
                   if ($specIndex -lt 0 -or $argv[$specIndex + 1] -ne $expected) {
