@@ -8,6 +8,7 @@ on:
       - prism-pascal-turbo3
       - prism-pascal-profiles
       - prism-pascal-experiments
+      - prism-pascal-workstation
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -15,6 +16,8 @@ on:
       - patches/prism-turbo3-sm61.patch
       - patches/prism-profile-options.patch
       - patches/prism-experiments.patch
+      - patches/prism-router-resource.patch
+      - patches/prism-vision-on-demand.patch
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
       - scripts/models.example.ini
@@ -68,6 +71,12 @@ jobs:
           [IO.File]::WriteAllText($experimentalPatch, [IO.File]::ReadAllText($experimentalPatch).Replace("`r`n", "`n"))
           git -C source apply --check $experimentalPatch
           git -C source apply $experimentalPatch
+          foreach ($name in 'prism-router-resource', 'prism-vision-on-demand') {
+            $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
+            [IO.File]::WriteAllText($extraPatch, [IO.File]::ReadAllText($extraPatch).Replace("`r`n", "`n"))
+            git -C source apply --check $extraPatch
+            git -C source apply $extraPatch
+          }
           git -C source diff --check
           git -C source diff --stat
 
@@ -119,7 +128,7 @@ jobs:
           Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $help = & (Join-Path $PWD 'dist\llama-server.exe') --help | Out-String
-          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail') {
+          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib') {
             if (!$help.Contains($option)) { throw "Missing server option $option" }
           }
           @(

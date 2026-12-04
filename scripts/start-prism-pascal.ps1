@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Model,
     [string]$VisionProjector,
     [switch]$VisionOnCpu,
+    [switch]$VisionGpuOnDemand,
+    [ValidateRange(0, 65536)][int]$VisionGpuReserveMiB = 512,
     [ValidateRange(1, 262144)][int]$Context = 8192,
     [ValidateRange(1, 2048)][int]$MicroBatch = 256,
     [switch]$Ptq1Mmq,
@@ -28,8 +30,11 @@ $ErrorActionPreference = 'Stop'
 if ($DraftTokens -eq 0 -and ($DraftModel -or $PSBoundParameters.ContainsKey('DraftWindow') -or $DraftPrefillTail -or $MtpPrefill)) {
     throw 'DraftModel, DraftWindow, DraftPrefillTail and MtpPrefill require DraftTokens greater than zero.'
 }
-if ($VisionOnCpu -and !$VisionProjector) {
-    throw 'VisionOnCpu requires a VisionProjector.'
+if (($VisionOnCpu -or $VisionGpuOnDemand) -and !$VisionProjector) {
+    throw 'VisionOnCpu and VisionGpuOnDemand require a VisionProjector.'
+}
+if ($PSBoundParameters.ContainsKey('VisionGpuReserveMiB') -and !$VisionGpuOnDemand) {
+    throw 'VisionGpuReserveMiB requires VisionGpuOnDemand.'
 }
 $serverPath = (Resolve-Path -LiteralPath $Server).ProviderPath
 $modelPath = (Resolve-Path -LiteralPath $Model).ProviderPath
@@ -52,6 +57,9 @@ if ($VisionProjector) {
     $arguments += @('--mmproj', (Resolve-Path -LiteralPath $VisionProjector).ProviderPath)
     if ($VisionOnCpu) {
         $arguments += '--no-mmproj-offload'
+    }
+    if ($VisionGpuOnDemand) {
+        $arguments += @('--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib', "$VisionGpuReserveMiB")
     }
 }
 if ($PSBoundParameters.ContainsKey('HostCacheMiB')) {

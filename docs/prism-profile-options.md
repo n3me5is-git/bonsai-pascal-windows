@@ -31,3 +31,13 @@ Use the keys with a `--` prefix on the command line. The selected model process 
 - Use `mmproj-offload = false` in a profile, `--no-mmproj-offload` on the server, or `-VisionOnCpu` on the launcher to keep the multimodal projector on the CPU. Vision input remains available. Image encoding then uses CPU time, and the text model still uses its chosen GPU placement.
 
 Compare each experiment separately against its own control. For the MTP tail, include a longer prompt, a completely cached repeat, an edit to a middle turn, and an image request to confirm the full-ingest fallback. Compare greedy token IDs and draft acceptance as well as timings.
+# Workstation resource controls
+
+In router mode, `--pause-on-process game.exe,game2.exe` unloads model workers while any listed Windows process is running. Names match executable basenames. Admission resumes when the list is clear. During a pause the model API and its health endpoint return HTTP 503 with `Retry-After`. A request already in progress may end when its model unloads.
+
+`--router-control-port 18081` enables a separate listener bound to `127.0.0.1`. A companion app can call `GET /router/availability` and `POST /router/availability` on this port. Send `{"available":false,"ttl_seconds":30}` to pause temporarily and refresh the lease as needed. Send `{"available":true}` to clear the companion's pause. A running process on the pause list still keeps models paused. The model listener can independently bind to `0.0.0.0` and has no access to the local control routes. If the router has an API key, use it for the control requests too.
+
+## On-demand vision projector
+
+Add `--mmproj-gpu-on-demand` or use the launcher's `-VisionGpuOnDemand` with a projector file. The projector stays registered on CPU. For an uncached image, the server can temporarily load the GPU projector and release it after encoding. `--mmproj-gpu-reserve-mib` keeps a configurable memory margin (512 MiB by default). The CPU path handles images when memory is tight, and handles audio and multimodal batching.
+

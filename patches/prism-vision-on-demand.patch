@@ -1,0 +1,287 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -743,6 +743,8 @@
+     std::string models_dir    = "";     // directory containing models for the router server
+     std::string models_preset = "";     // directory containing model presets for the router server
+     std::vector<std::string> router_pause_processes;
++    bool mmproj_gpu_on_demand = false;
++    int mmproj_gpu_reserve_mib = 512;
+     int router_control_port = 0;
+     int models_max = 4;                 // maximum number of models to load simultaneously
+     bool models_autoload = true;        // automatically load models when requested via the router server
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3798,6 +3798,23 @@
+         &common_params_pascal_profile::mtp_prefill, {"default", "kv-only", "lean"});
+ 
+     add_opt(common_arg(
++        {"--mmproj-gpu-on-demand"},
++        "keep the projector on CPU and try a temporary GPU projector for uncached images",
++        [](common_params & params) { params.mmproj_gpu_on_demand = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--mmproj-gpu-reserve-mib"}, "N",
++        "leave this much GPU memory free after estimated on-demand projector allocations (default: 512)",
++        [](common_params & params, const std::string & value) {
++            const int reserve = std::stoi(value);
++            if (reserve < 0 || reserve > 65536) {
++                throw std::invalid_argument("mmproj-gpu-reserve-mib must be between 0 and 65536");
++            }
++            params.mmproj_gpu_reserve_mib = reserve;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++
++    add_opt(common_arg(
+         {"--pause-on-process"}, "EXES",
+         "Windows router: unload models while any listed process is running (comma-separated executable names)",
+         [](common_params & params, const std::string & value) {
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -257,6 +257,13 @@
+     }
+ };
+ 
++struct server_mmproj_on_demand {
++    std::string path;
++    mtmd_context_params params;
++    std::map<ggml_backend_dev_t, size_t> gpu_memory;
++    size_t reserve = 0;
++};
++
+ struct server_slot {
+     int id;
+ 
+@@ -268,6 +275,7 @@
+     // multimodal
+     mtmd_context * mctx = nullptr;
+     mtmd::batch_ptr mbatch = nullptr;
++    const server_mmproj_on_demand * mmproj_on_demand = nullptr;
+ 
+     struct tts_ctx {
+         mtmd_helper::gen_audio ctx;
+@@ -901,6 +909,50 @@
+     return 0;
+ }
+ 
++// Encode one image, copy the output to host RAM, and destroy the temporary
++// GPU batch and projector before the target reserves or evaluates prompt rows.
++static std::vector<float> try_encode_image_on_gpu(const server_slot & slot, const mtmd_input_chunk * chunk) {
++    const auto * config = slot.mmproj_on_demand;
++    if (!config || config->gpu_memory.empty() || mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
++        return {};
++    }
++
++    for (const auto & [device, needed] : config->gpu_memory) {
++        size_t free = 0, total = 0;
++        ggml_backend_dev_memory(device, &free, &total);
++        if (free < config->reserve || free - config->reserve < needed) {
++            SLT_TRC(slot, "projector stays on CPU: free=%zu, estimated=%zu, reserve=%zu\n",
++                    free, needed, config->reserve);
++            return {};
++        }
++    }
++    try {
++        const auto * model = llama_get_model(slot.ctx_tgt);
++        mtmd::context_ptr gpu(mtmd_init_from_file(config->path.c_str(), model, config->params));
++        if (!gpu) {
++            return {};
++        }
++        mtmd::batch_ptr gpu_batch(mtmd_batch_init(gpu.get()));
++        if (!gpu_batch || mtmd_batch_add_chunk(gpu_batch.get(), chunk) != 0 || mtmd_batch_encode(gpu_batch.get()) != 0) {
++            SLT_WRN(slot, "%s", "on-demand GPU projector failed; retrying on CPU\n");
++            return {};
++        }
++        const float * output = mtmd_batch_get_output_embd(gpu_batch.get(), chunk);
++        if (!output) {
++            return {};
++        }
++        const size_t count = mtmd_input_chunk_get_n_tokens(chunk) * size_t(llama_model_n_embd_inp(model));
++        std::vector<float> embeddings(output, output + count);
++        gpu_batch.reset();
++        gpu.reset();
++        SLT_TRC(slot, "%s", "on-demand GPU image encoded and projector released\n");
++        return embeddings;
++    } catch (const std::exception & e) {
++        SLT_WRN(slot, "on-demand GPU projector failed; retrying on CPU: %s\n", e.what());
++        return {};
++    }
++}
++
+ // returns 0 on success
+ // caller need to update prompt.tokens after a successful call to keep track of the processing progress
+ // note: this is not a member of server_slot because we want to run it inside yield_to_queue
+@@ -913,62 +965,64 @@
+     const auto & chunk = input_tokens.find_chunk(idx);
+     int32_t res = 0;
+ 
+-    auto try_decode = [&]() -> int32_t {
+-        if (mbatch) {
+-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+-            if (embd) {
+-                struct cb_data_t {
+-                    common_speculative * spec;
+-                    llama_context * ctx;
+-                } cb_data = { slot.spec, slot.ctx_tgt };
+-
+-                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
+-                    const auto * data = static_cast<cb_data_t *>(user_data);
+-
+-                    common_batch batch(data->ctx);
+-                    for (int32_t i = 0; i < b->n_tokens; ++i) {
+-                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+-                        for (int32_t j = 0; j < b->n_pos; ++j) {
+-                            pos[j] = b->pos[j * b->n_tokens + i];
+-                        }
+-                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
++    auto try_decode = [&](float * embd) -> int32_t {
++        if (embd) {
++            struct cb_data_t {
++                common_speculative * spec;
++                llama_context * ctx;
++            } cb_data = { slot.spec, slot.ctx_tgt };
++
++            static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
++                const auto * data = static_cast<cb_data_t *>(user_data);
++
++                common_batch batch(data->ctx);
++                for (int32_t i = 0; i < b->n_tokens; ++i) {
++                    llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
++                    for (int32_t j = 0; j < b->n_pos; ++j) {
++                        pos[j] = b->pos[j * b->n_tokens + i];
+                     }
+-
+-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+-                };
+-
+-                llama_pos new_n_past; // unused for now
+-                res = mtmd_helper_decode_image_chunk(
+-                    mctx,
+-                    slot.ctx_tgt,
+-                    chunk.get(),
+-                    embd,
+-                    slot.prompt.tokens.pos_next(),
+-                    slot.id,
+-                    llama_n_batch(slot.ctx_tgt),
+-                    &new_n_past,
+-                    cb,
+-                    &cb_data
+-                );
+-                if (res != 0) {
+-                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
+-                    return -1;
+-                }
+-                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+-                return 0; // success
+-            }
++                    batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
++                }
++
++                return common_speculative_process(data->spec, batch) ? 0 : 1;
++            };
++
++            llama_pos new_n_past; // unused for now
++            res = mtmd_helper_decode_image_chunk(
++                mctx,
++                slot.ctx_tgt,
++                chunk.get(),
++                embd,
++                slot.prompt.tokens.pos_next(),
++                slot.id,
++                llama_n_batch(slot.ctx_tgt),
++                &new_n_past,
++                cb,
++                &cb_data
++            );
++            if (res != 0) {
++                SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
++                return -1;
++            }
++            n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
++            return 0; // success
+         }
+         return 1; // (non-error) need to create & encode batch
+     };
+ 
+     // if the batch is already exist, try searching & encode
+-    res = try_decode();
++    res = try_decode(mbatch ? mtmd_batch_get_output_embd(mbatch.get(), chunk.get()) : nullptr);
+     if (res == 0) {
+         return 0;
+     }
+     if (res < 0) {
+         // fatal error
+         return res;
++    }
++
++    auto gpu_embeddings = try_encode_image_on_gpu(slot, chunk.get());
++    if (!gpu_embeddings.empty()) {
++        return try_decode(gpu_embeddings.data());
+     }
+ 
+     // otherwise, the batch is either uninitialized or is used up
+@@ -977,7 +1031,7 @@
+         return -1;
+     }
+ 
+-    return try_decode();
++    return try_decode(mtmd_batch_get_output_embd(mbatch.get(), chunk.get()));
+ }
+ 
+ // add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
+@@ -1022,6 +1076,7 @@
+     llama_model * model_tgt = nullptr;
+ 
+     mtmd_context * mctx = nullptr;
++    std::optional<server_mmproj_on_demand> mmproj_on_demand;
+     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
+     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+     const llama_vocab * vocab = nullptr;
+@@ -1238,8 +1293,8 @@
+         std::string & mmproj_path = params_base.mmproj.path;
+         mtmd_context_params mparams = mtmd_context_params_default();
+         if (has_mmproj) {
+-            mparams.use_gpu          = params_base.mmproj_use_gpu;
+-            mparams.device           = params_base.mmproj_device;
++            mparams.use_gpu          = params_base.mmproj_use_gpu && !params_base.mmproj_gpu_on_demand;
++            mparams.device           = params_base.mmproj_gpu_on_demand ? nullptr : params_base.mmproj_device;
+             mparams.print_timings    = false;
+             mparams.n_threads        = params_base.cpuparams.n_threads;
+             mparams.flash_attn_type  = params_base.flash_attn_type;
+@@ -1392,6 +1447,29 @@
+             }
+             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+ 
++            mmproj_on_demand.reset();
++            if (params_base.mmproj_gpu_on_demand && mtmd_support_vision(mctx) && !use_mixed_batch()) {
++                auto gpu_params = mparams;
++                gpu_params.use_gpu = true;
++                gpu_params.device = params_base.mmproj_device;
++                gpu_params.warmup = false;
++                gpu_params.progress_callback = nullptr;
++                gpu_params.progress_callback_user_data = nullptr;
++                const auto usage = mtmd_get_memory_usage(mmproj_path.c_str(), gpu_params);
++                std::map<ggml_backend_dev_t, size_t> gpu_memory;
++                for (const auto & [device, bytes] : usage.backend_mem_usage) {
++                    if (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU && bytes > 0) {
++                        gpu_memory[device] = bytes;
++                    }
++                }
++                if (!gpu_memory.empty()) {
++                    mmproj_on_demand.emplace(server_mmproj_on_demand{
++                        mmproj_path, gpu_params, std::move(gpu_memory),
++                        size_t(params_base.mmproj_gpu_reserve_mib) * 1024 * 1024});
++                    SRV_INF("%s", "on-demand GPU vision projector configured\n");
++                }
++            }
++
+             init_opt.video_params.fps_target = params_base.video_fps;
+             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
+             init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
+@@ -1550,6 +1628,7 @@
+             slot.stats.speculative = slot.can_speculate();
+ 
+             slot.mctx                   = mctx;
++            slot.mmproj_on_demand       = mmproj_on_demand ? &*mmproj_on_demand : nullptr;
+             slot.prompt.tokens.has_mtmd = mctx != nullptr;
+ 
+             if (has_cap_tts()) {

@@ -1,0 +1,426 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -742,6 +742,8 @@
+     // router server configs
+     std::string models_dir    = "";     // directory containing models for the router server
+     std::string models_preset = "";     // directory containing model presets for the router server
++    std::vector<std::string> router_pause_processes;
++    int router_control_port = 0;
+     int models_max = 4;                 // maximum number of models to load simultaneously
+     bool models_autoload = true;        // automatically load models when requested via the router server
+     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3798,6 +3798,39 @@
+         &common_params_pascal_profile::mtp_prefill, {"default", "kv-only", "lean"});
+ 
+     add_opt(common_arg(
++        {"--pause-on-process"}, "EXES",
++        "Windows router: unload models while any listed process is running (comma-separated executable names)",
++        [](common_params & params, const std::string & value) {
++#ifdef _WIN32
++            params.router_pause_processes = string_split<std::string>(value, ',');
++            for (auto & name : params.router_pause_processes) {
++                const auto first = name.find_first_not_of(" \t");
++                const auto last  = name.find_last_not_of(" \t");
++                if (first == std::string::npos || name.find_first_of("/\\:") != std::string::npos) {
++                    throw std::invalid_argument("pause-on-process takes executable names, not paths");
++                }
++                name = name.substr(first, last - first + 1);
++            }
++#else
++            (void) params;
++            (void) value;
++            throw std::invalid_argument("pause-on-process requires Windows");
++#endif
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ROUTER_PAUSE_ON_PROCESS"));
++    add_opt(common_arg(
++        {"--router-control-port"}, "PORT",
++        "separate localhost-only listener for temporary router availability control (0 = disabled)",
++        [](common_params & params, const std::string & value) {
++            const int port = std::stoi(value);
++            if (port < 0 || port > 65535) {
++                throw std::invalid_argument("router-control-port must be between 0 and 65535");
++            }
++            params.router_control_port = port;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ROUTER_CONTROL_PORT"));
++
++    add_opt(common_arg(
+         {"--models-dir"}, "PATH",
+         "directory containing models for the router server (default: disabled)",
+         [](common_params & params, const std::string & value) {
+--- a/tools/server/server-models.h
++++ b/tools/server/server-models.h
+@@ -248,6 +248,11 @@
+     common_preset_context ctx_preset;
+ 
+     common_params base_params;
++    std::atomic<bool> resource_paused{false};
++    int64_t process_hold_until = 0;   // protected by mutex
++    int64_t companion_hold_until = 0; // protected by mutex
++    void poll_resource_pause();
++    void update_resource_pause_locked(int64_t now);
+     std::string bin_path;
+     std::vector<std::string> base_env;
+     common_preset base_preset; // base preset from llama-server CLI args
+@@ -330,6 +335,10 @@
+     void load(const std::string & name, const load_options & opts);
+     void unload(const std::string & name);
+     void unload_all();
++    bool is_resource_paused() const { return resource_paused.load(); }
++    bool resource_control_enabled() const;
++    void set_companion_availability(bool available, int ttl_seconds);
++    server_http_res_ptr resource_unavailable_response() const;
+ 
+     struct update_status_args {
+         server_model_status status;
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -31,7 +31,10 @@
+ #include <sstream>
+ #include <cstring>
+ 
+-#ifndef _WIN32
++#ifdef _WIN32
++#include <tlhelp32.h>
++#include <cctype>
++#else
+ extern char **environ;
+ #endif
+ 
+@@ -189,6 +192,7 @@
+     }
+ 
+     void run() {
++        int64_t next_resource_poll = 0;
+         while (true) {
+             if (handle_commands()) {
+                 return;
+@@ -198,6 +202,13 @@
+             // a child whose output closed is polled for its exit every 50 ms
+             int64_t now     = ggml_time_ms();
+             int64_t timeout = -1;
++            if (models.resource_control_enabled()) {
++                if (now >= next_resource_poll) {
++                    models.poll_resource_pause();
++                    next_resource_poll = now + 1000;
++                }
++                timeout = std::max<int64_t>(0, next_resource_poll - now);
++            }
+             for (const auto & c : children) {
+                 if (c.eof) {
+                     timeout = timeout < 0 ? 50 : std::min<int64_t>(timeout, 50);
+@@ -432,6 +443,8 @@
+     preset.unset_option("LLAMA_ARG_MODELS_MAX");
+     preset.unset_option("LLAMA_ARG_MODELS_PRESET");
+     preset.unset_option("LLAMA_ARG_MODELS_AUTOLOAD");
++    preset.unset_option("LLAMA_ARG_ROUTER_PAUSE_ON_PROCESS");
++    preset.unset_option("LLAMA_ARG_ROUTER_CONTROL_PORT");
+     preset.unset_option("LLAMA_ARG_CONNECT");
+     preset.unset_option("LLAMA_ARG_CONNECT_CODE");
+     if (unset_model_args) {
+@@ -573,10 +586,102 @@
+     }
+     unfinished_downloads.load();
+     load_models();
++    if (resource_control_enabled()) {
++        poll_resource_pause();
++    }
+     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+ }
+ 
+ server_models::~server_models() = default;
++
++bool server_models::resource_control_enabled() const {
++    return base_params.router_control_port > 0 || !base_params.router_pause_processes.empty();
++}
++
++#ifdef _WIN32
++static std::string router_process_name(std::string name) {
++    std::transform(name.begin(), name.end(), name.begin(),
++        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
++    return name;
++}
++
++static std::optional<bool> router_process_running(const std::vector<std::string> & configured) {
++    std::vector<std::string> names;
++    for (const auto & name : configured) {
++        names.push_back(router_process_name(name));
++    }
++
++    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++    if (snapshot == INVALID_HANDLE_VALUE) {
++        return std::nullopt;
++    }
++    PROCESSENTRY32W entry{};
++    entry.dwSize = sizeof(entry);
++    if (!Process32FirstW(snapshot, &entry)) {
++        CloseHandle(snapshot);
++        return std::nullopt;
++    }
++    bool found = false;
++    do {
++        const auto name = router_process_name(wstring_to_utf8(entry.szExeFile));
++        found = std::find(names.begin(), names.end(), name) != names.end();
++    } while (!found && Process32NextW(snapshot, &entry));
++    CloseHandle(snapshot);
++    return found;
++}
++#endif
++
++void server_models::poll_resource_pause() {
++    std::optional<bool> process_running;
++#ifdef _WIN32
++    if (!base_params.router_pause_processes.empty()) {
++        process_running = router_process_running(base_params.router_pause_processes);
++    }
++#endif
++    const int64_t now = ggml_time_ms();
++    std::lock_guard<std::mutex> lk(mutex);
++    if (process_running.value_or(false) || (!process_running.has_value() && process_hold_until > now)) {
++        // Avoid reloading as a game replaces its executable during startup.
++        process_hold_until = now + 3000;
++    }
++    update_resource_pause_locked(now);
++}
++
++void server_models::set_companion_availability(bool available, int ttl_seconds) {
++    const int64_t now = ggml_time_ms();
++    std::lock_guard<std::mutex> lk(mutex);
++    companion_hold_until = available ? 0 : now + int64_t(ttl_seconds) * 1000;
++    update_resource_pause_locked(now);
++}
++
++void server_models::update_resource_pause_locked(int64_t now) {
++    const bool paused = process_hold_until > now || companion_hold_until > now;
++    if (resource_paused.exchange(paused) == paused) {
++        return;
++    }
++    LOG_INF("router resource pause %s\n", paused ? "active" : "cleared");
++    if (paused) {
++        for (auto & [name, inst] : mapping) {
++            if (!inst.meta.is_running()) {
++                continue;
++            }
++            const bool loading = inst.meta.status == SERVER_MODEL_STATUS_LOADING;
++            if (loading) {
++                inst.subproc->terminate();
++            }
++            request_stop(name, !loading);
++        }
++    }
++    cv.notify_all();
++}
++
++server_http_res_ptr server_models::resource_unavailable_response() const {
++    auto response = std::make_unique<server_http_res>();
++    response->status = 503;
++    response->headers["Retry-After"] = "3";
++    response->data = R"({"error":{"code":503,"message":"Inference is temporarily paused by the router resource policy","type":"service_unavailable"}})";
++    return response;
++}
+ 
+ void server_models::instance_t::request_exit() const {
+     request_child_exit(*subproc);
+@@ -1333,6 +1438,9 @@
+     // edge case: block until any in-progress reload has finished so we always load
+     // against the freshest preset and a consistent mapping state
+     cv.wait(lk, [this]() { return !is_reloading; });
++    if (resource_paused.load()) {
++        return;
++    }
+ 
+     // a download over an existing entry is decided under the lock, so a load of the
+     // same model cannot start in between: a paused download or an idle cached model
+@@ -1723,6 +1831,9 @@
+ }
+ 
+ bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop) {
++    if (is_resource_paused()) {
++        return false;
++    }
+     auto meta = get_meta(name);
+     if (!meta.has_value()) {
+         throw std::runtime_error("model name=" + name + " is not found");
+@@ -1765,6 +1876,10 @@
+     try {
+         bool saw_loading = false;
+         while (true) {
++            if (is_resource_paused()) {
++                leave_queue();
++                return false;
++            }
+             auto it = mapping.find(name);
+             if (it == mapping.end()) {
+                 break; // removed by another code path, nothing to wait for
+@@ -2193,6 +2308,9 @@
+     };
+ 
+     this->proxy_get = [this](const server_http_req & req) {
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         std::string method = "GET";
+         std::string name = req.get_param("model");
+         bool autoload = is_autoload(params, req);
+@@ -2203,10 +2321,18 @@
+         if (autoload) {
+             models.ensure_model_ready(name, req.should_stop);
+         }
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         return models.proxy_request(req, method, name, false);
+     };
+ 
+     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
++        if (models.is_resource_paused()) {
++            conn.send(R"({"type":"error","error":{"code":503,"message":"Inference is temporarily paused","type":"service_unavailable"}})");
++            conn.close();
++            return;
++        }
+         std::string name = req.get_param("model");
+         bool autoload = is_autoload(params, req);
+         auto error_res = std::make_unique<server_http_res>();
+@@ -2225,6 +2351,9 @@
+     };
+ 
+     this->proxy_post = [this](const server_http_req & req) {
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         std::string method = "POST";
+         json body = json::parse(req.body);
+         std::string name = json_value(body, "model", std::string());
+@@ -2252,10 +2381,16 @@
+         // a session request that waited for a load detaches from the client socket: the
+         // client may have dropped during the wait (page reload) and the session buffer must
+         // still receive the generation for a later resume
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+     };
+ 
+     this->post_router_models_load = [this](const server_http_req & req) {
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         auto res = std::make_unique<server_http_res>();
+         json body = json::parse(req.body);
+         std::string name = json_value(body, "model", std::string());
+@@ -2269,6 +2404,9 @@
+             return res;
+         }
+         models.load(meta->name);
++        if (models.is_resource_paused()) {
++            return models.resource_unavailable_response();
++        }
+         res_ok(res, {{"success", true}});
+         return res;
+     };
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -454,8 +454,69 @@
+         return 1;
+     }
+ 
++    auto & models = models_routes->models;
++    std::optional<common_params> control_params;
++    std::optional<server_http_context> control_http;
++    if (models.resource_control_enabled()) {
++        const auto get_health = routes.get_health;
++        routes.get_health = [&models, get_health](const server_http_req & req) {
++            return models.is_resource_paused() ? models.resource_unavailable_response() : get_health(req);
++        };
++    }
++    if (params.router_control_port > 0) {
++        if (params.router_control_port == params.port) {
++            SRV_ERR("%s", "router-control-port must differ from the model API port\n");
++            return 1;
++        }
++        auto & local = control_params.emplace(params);
++        local.hostnames = {"127.0.0.1"};
++        local.port = params.router_control_port;
++        local.api_prefix.clear();
++        local.ssl_file_key.clear();
++        local.ssl_file_cert.clear();
++        local.ui = false;
++        local.cors_credentials = false;
++        local.cors_origins = "http://127.0.0.1:" + std::to_string(local.port);
++        control_http.emplace();
++        if (!control_http->init(local)) {
++            SRV_ERR("%s", "failed to initialize local router control listener\n");
++            return 1;
++        }
++        control_http->get("/router/availability", ex_wrapper([&models](const server_http_req &) {
++            auto res = std::make_unique<server_http_res>();
++            res_ok(res, {{"available", !models.is_resource_paused()}});
++            return res;
++        }));
++        control_http->post("/router/availability", ex_wrapper([&models](const server_http_req & req) {
++            auto res = std::make_unique<server_http_res>();
++            for (const auto & [name, value] : req.headers) {
++                const bool is_origin = name.size() == 6 &&
++                    std::equal(name.begin(), name.end(), "origin", [](char lhs, char rhs) { return (lhs | 32) == rhs; });
++                if (!value.empty() && is_origin) {
++                    res->status = 403;
++                    res->data = R"({"error":{"message":"Browser origins cannot modify router availability"}})";
++                    return res;
++                }
++            }
++            const json body = json::parse(req.body);
++            if (!body.contains("available") || !body["available"].is_boolean() ||
++                    (body.contains("ttl_seconds") && !body["ttl_seconds"].is_number_integer())) {
++                res_err(res, format_error_response("set available to a boolean and ttl_seconds to an integer", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            const bool available = body["available"].get<bool>();
++            const int64_t ttl = json_value(body, "ttl_seconds", int64_t(30));
++            if (ttl < 1 || ttl > 3600) {
++                res_err(res, format_error_response("ttl_seconds must be between 1 and 3600", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            models.set_companion_availability(available, int(ttl));
++            res_ok(res, {{"available", !models.is_resource_paused()}});
++            return res;
++        }));
++    }
++
+     // proxy handlers
+-    // note: routes.get_health stays the same
+     routes.get_metrics                 = models_routes->proxy_get;
+     routes.post_props                  = models_routes->proxy_post;
+     routes.post_completions            = models_routes->proxy_post;
+@@ -503,7 +564,11 @@
+         return 1;
+     }
+ 
+-    auto clean_up = [&models_routes, &mcp_mgr]() {
++    auto clean_up = [&models_routes, &mcp_mgr, &control_http]() {
++        if (control_http) {
++            control_http->stop();
++            control_http->join();
++        }
+         SRV_INF("%s: cleaning up before exit...\n", __func__);
+         // stop the session GC first, it finalizes live sessions and wakes pending readers
+         server_stream_session_manager_stop();
+@@ -519,6 +584,16 @@
+         clean_up();
+         SRV_ERR("%s", "exiting due to HTTP server error\n");
+         return 1;
++    }
++    if (control_http) {
++        if (!control_http->start()) {
++            ctx_http.stop();
++            ctx_http.join();
++            clean_up();
++            SRV_ERR("%s", "failed to start local router control listener\n");
++            return 1;
++        }
++        control_http->is_ready.store(true);
+     }
+     ctx_http.is_ready.store(true);
+ 
