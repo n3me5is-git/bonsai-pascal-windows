@@ -3,7 +3,7 @@ name: Package the PrismML Pascal preview
 on:
   workflow_run:
     workflows: ['Build PrismML for Windows Pascal']
-    branches: [prism-pascal]
+    branches: [prism-pascal, prism-pascal-turbo3]
     types: [completed]
   workflow_dispatch:
     inputs:
