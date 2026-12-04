@@ -49,14 +49,18 @@ jobs:
           Get-ChildItem release -Filter '*.zip' | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
             Set-Content -LiteralPath release/SHA256SUMS.txt -Encoding Ascii
-      - name: Publish new assets and mark the original preview superseded
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pascal-windows-runtime-fix-x64
+          path: release/pascal-windows-runtime-fix-x64.zip
+          if-no-files-found: error
+      - name: Publish new assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $repo = $env:GITHUB_REPOSITORY
           $fixed = $env:FIXED_RELEASE
-          $original = $env:BASE_RELEASE
           $known = gh api "repos/$repo/releases?per_page=100" | ConvertFrom-Json
           $existing = $known | Where-Object tag_name -eq $fixed
           if (-not $existing -or $existing.draft) {
@@ -72,12 +76,22 @@ jobs:
             )
             $notes | Set-Content -LiteralPath release-notes.txt -Encoding utf8
             if (-not $existing) {
-              gh release create $fixed --repo $repo --target fb3f08eb78320ab82f331c9b3552ca39e39de1b7 --title $title --notes-file release-notes.txt --draft --prerelease
+              gh release create $fixed --repo $repo --title $title --notes-file release-notes.txt --draft --prerelease
             }
             $assets = @(Get-ChildItem release -File | Select-Object -ExpandProperty FullName)
             gh release upload $fixed @assets --repo $repo --clobber
             gh release edit $fixed --repo $repo --draft=false
           }
+          gh release view $fixed --repo $repo --json url,assets
+      - name: Mark the original preview superseded
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $fixed = $env:FIXED_RELEASE
+          $original = $env:BASE_RELEASE
           $url = gh release view $fixed --repo $repo --json url --jq .url
           $oldNotes = gh release view $original --repo $repo --json body --jq .body
           if (($oldNotes -join "`n") -notlike "*$fixed*") {
@@ -85,4 +99,3 @@ jobs:
               Set-Content -LiteralPath original-notes.txt -Encoding utf8
             gh release edit $original --repo $repo --notes-file original-notes.txt
           }
-          gh release view $fixed --repo $repo --json url,assets
