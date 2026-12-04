@@ -147,16 +147,33 @@ jobs:
           }
           Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
-          $help = & (Join-Path $PWD 'dist\llama-server.exe') --help | Out-String
-          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib') {
-            if (!$help.Contains($option)) { throw "Missing server option $option" }
+          $options = '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib'
+          $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
+          if (Test-Path -LiteralPath $driver) {
+            $help = & (Join-Path $PWD 'dist\llama-server.exe') --help | Out-String
+            foreach ($option in $options) {
+              if (!$help.Contains($option)) { throw "Missing server option $option" }
+            }
+            $validation = 'Server --help and native CUDA package verified.'
+          } else {
+            $serverFiles = @(Get-Item -LiteralPath 'dist/llama-server.exe') + @(Get-ChildItem -LiteralPath dist -Filter 'llama*.dll')
+            $literals = foreach ($file in $serverFiles) {
+              [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName))
+            }
+            foreach ($option in $options) {
+              if (!($literals | Where-Object { $_.Contains("$option`0") } | Select-Object -First 1)) {
+                throw "Missing compiled server option $option"
+              }
+            }
+            $validation = 'Native CUDA code, DLL dependencies and compiled options verified. No NVIDIA driver on this runner. Server startup needs a Pascal device.'
           }
+          Write-Host $validation
           @(
             "PrismML source: $env:SOURCE_REV"
             "Package commit: $env:GITHUB_SHA"
             'CUDA 12.4.1, native sm_61'
             'Use models.example.ini to configure model-specific runtime options.'
-            'The hosted runner verifies packaging. GPU inference needs a Pascal device.'
+            $validation
           ) | Set-Content dist/BUILD.txt
           Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
