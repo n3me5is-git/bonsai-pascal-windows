@@ -2,14 +2,17 @@ param(
     [Parameter(Mandatory)][string]$Server,
     [Parameter(Mandatory)][string]$Model,
     [string]$VisionProjector,
+    [switch]$VisionOnCpu,
     [ValidateRange(1, 262144)][int]$Context = 8192,
     [ValidateRange(1, 2048)][int]$MicroBatch = 256,
     [switch]$Ptq1Mmq,
+    [switch]$Ptq1Fusion2Col,
     [ValidateSet('off','16','32')][string]$GdnChunk = 'off',
     [ValidateSet('q4_0','q8_0','turbo3','f16')][string]$Cache = 'q4_0',
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
     [string]$DraftModel,
     [ValidateRange(0, 262144)][int]$DraftWindow,
+    [ValidateRange(0, 262144)][int]$DraftPrefillTail,
     [ValidateSet('default','kv-only','lean')][string]$MtpPrefill,
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
     [ValidateRange(0, 32)][int]$Checkpoints,
@@ -22,8 +25,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($DraftTokens -eq 0 -and ($DraftModel -or $PSBoundParameters.ContainsKey('DraftWindow') -or $MtpPrefill)) {
-    throw 'DraftModel, DraftWindow and MtpPrefill require DraftTokens greater than zero.'
+if ($DraftTokens -eq 0 -and ($DraftModel -or $PSBoundParameters.ContainsKey('DraftWindow') -or $DraftPrefillTail -or $MtpPrefill)) {
+    throw 'DraftModel, DraftWindow, DraftPrefillTail and MtpPrefill require DraftTokens greater than zero.'
+}
+if ($VisionOnCpu -and !$VisionProjector) {
+    throw 'VisionOnCpu requires a VisionProjector.'
 }
 $serverPath = (Resolve-Path -LiteralPath $Server).ProviderPath
 $modelPath = (Resolve-Path -LiteralPath $Model).ProviderPath
@@ -39,8 +45,14 @@ $arguments = @(
 if ($CudaFusion) {
     $arguments += @('--cuda-fusion', $CudaFusion)
 }
+if ($Ptq1Fusion2Col) {
+    $arguments += @('--cuda-pascal-ptq1-fusion-2col', 'on')
+}
 if ($VisionProjector) {
     $arguments += @('--mmproj', (Resolve-Path -LiteralPath $VisionProjector).ProviderPath)
+    if ($VisionOnCpu) {
+        $arguments += '--no-mmproj-offload'
+    }
 }
 if ($PSBoundParameters.ContainsKey('HostCacheMiB')) {
     $arguments += @('--cache-ram', "$HostCacheMiB")
@@ -58,6 +70,9 @@ if ($DraftTokens -gt 0) {
     }
     if ($PSBoundParameters.ContainsKey('DraftWindow')) {
         $arguments += @('--spec-draft-window', "$DraftWindow")
+    }
+    if ($PSBoundParameters.ContainsKey('DraftPrefillTail')) {
+        $arguments += @('--spec-draft-prefill-tail', "$DraftPrefillTail")
     }
     if ($MtpPrefill) {
         $arguments += @('--mtp-prefill', $MtpPrefill)

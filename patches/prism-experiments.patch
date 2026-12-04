@@ -1,0 +1,399 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -350,6 +350,7 @@
+     // at any depth. The MTP head predicts the next few tokens from recent context: 16k rows accept as many
+     // drafts as the full history at 131k.
+     int32_t n_window = 0;
++    int32_t n_prefill_tail = 0; // 0 ingests the full prompt into the drafter
+ 
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+@@ -475,6 +476,7 @@
+ struct common_params_pascal_profile {
+     std::string fusion;
+     std::string ptq1_mmq;
++    std::string ptq1_fusion_2col;
+     std::string gdn_chunk;
+     std::string graphs;
+     std::string fast_copy;
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1313,6 +1313,9 @@
+     if (!profile.ptq1_mmq.empty()) {
+         set_pascal_profile_env("GGML_CUDA_PASCAL_PTQ1_MMQ", profile.ptq1_mmq == "on" ? "1" : nullptr);
+     }
++    if (!profile.ptq1_fusion_2col.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_PTQ1_FUSION_2COL", profile.ptq1_fusion_2col == "on" ? "1" : nullptr);
++    }
+     if (!profile.gdn_chunk.empty()) {
+         set_pascal_profile_env("GGML_CUDA_GDN_PASCAL_CHUNK", profile.gdn_chunk.c_str());
+     }
+@@ -1363,6 +1366,14 @@
+             exit(0);
+         }
+         apply_pascal_profile(params.pascal_profile);
++        const char * mtp_lean = std::getenv("LLAMA_MTP_PREFILL_LEAN");
++        if (params.speculative.draft.n_prefill_tail > 0 && mtp_lean && std::atoi(mtp_lean) != 0) {
++            throw std::invalid_argument("spec-draft-prefill-tail cannot be combined with lean MTP prefill");
++        }
++        const auto & fusion = params.pascal_profile.fusion;
++        if (params.pascal_profile.ptq1_fusion_2col == "on" && !fusion.empty() && fusion != "auto") {
++            throw std::invalid_argument("cuda-pascal-ptq1-fusion-2col requires cuda-fusion auto");
++        }
+         params.lr.init();
+     } catch (const std::invalid_argument & ex) {
+         fprintf(stderr, "%s\n", ex.what());
+@@ -3773,6 +3784,8 @@
+         &common_params_pascal_profile::fusion, {"auto", "off", "matvec-off", "ptq1-off"});
+     add_pascal_profile_option("--cuda-pascal-ptq1-mmq", "Pascal PTQ1_0 DP4A prefill: on, off",
+         &common_params_pascal_profile::ptq1_mmq, {"on", "off"});
++    add_pascal_profile_option("--cuda-pascal-ptq1-fusion-2col", "experimental Pascal PTQ1_0 two-column gate fusion: on, off",
++        &common_params_pascal_profile::ptq1_fusion_2col, {"on", "off"});
+     add_pascal_profile_option("--cuda-pascal-gdn-chunk", "Pascal GDN prefill chunk size: off, 16, 32",
+         &common_params_pascal_profile::gdn_chunk, {"off", "16", "32"});
+     add_pascal_profile_option("--cuda-pascal-graphs", "CUDA graphs policy: auto, off, decode, force",
+@@ -4374,6 +4387,17 @@
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SYNTH_RATES"));
+     add_opt(common_arg(
++        {"--spec-draft-prefill-tail"}, "N",
++        "experimental MTP: ingest only the last N prompt tokens into the draft on a text-only single-slot request (0 = full prompt)",
++        [](common_params & params, const std::string & value) {
++            const int n = std::stoi(value);
++            if (n < 0 || n > 262144) {
++                throw std::invalid_argument("spec-draft-prefill-tail must be between 0 and 262144");
++            }
++            params.speculative.draft.n_prefill_tail = n;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"--spec-draft-window"}, "N",
+         string_format("draft (MTP) context keeps only the last N rows, so its cache stays small and a draft pass costs "
+                       "the same at any depth; 0 = full history (default: %d)", params.speculative.draft.n_window),
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,9 @@
+ // optionally call once at the beginning of a new generation
+ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+ 
++// Negative positions disable tail ingestion for this request.
++void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos end);
++
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -313,6 +313,8 @@
+     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
+ 
+     virtual bool process(const common_batch & batch) = 0;
++
++    virtual void set_prompt_end(llama_seq_id /*seq_id*/, llama_pos /*end*/) {}
+ 
+     // (optional) LLAMA_MTP_PREFILL_LEAN: work that can start as soon as the target decode of `batch` is launched
+     virtual bool flush_lean(const common_batch & /*batch*/) { return true; }
+@@ -2481,6 +2483,23 @@
+     // call to pair with, so it's stashed here until that next call fires.
+     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+ 
++    // This policy is activated only for one text sequence. The target still
++    // evaluates the entire prompt and verifies every draft.
++    llama_pos prefill_tail_end = -1;
++    llama_pos prefill_tail_begin = 0;
++
++    void set_prompt_end(llama_seq_id seq_id, llama_pos end) override {
++        prefill_tail_end = -1;
++        prefill_tail_begin = 0;
++        if (this->params.n_prefill_tail <= 0 || n_seq != 1 || seq_id != 0 || is_mem_shared || chain_heads ||
++                end <= this->params.n_prefill_tail) {
++            return;
++        }
++        prefill_tail_end = end;
++        prefill_tail_begin = end - this->params.n_prefill_tail;
++        SPC_INF("MTP draft prompt tail [%d, %d)\n", (int) prefill_tail_begin, (int) prefill_tail_end);
++    }
++
+     std::vector<int32_t> i_batch_beg;
+     std::vector<int32_t> i_batch_end;
+ 
+@@ -2780,6 +2799,10 @@
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        // The server calls begin after the last prompt batch. Never apply the
++        // prompt cutoff during verification, even after a context shift.
++        prefill_tail_end = -1;
++        prefill_tail_begin = 0;
+         if (FILE * lf = common_mtp_draft_log()) {
+             fprintf(lf, "{\"begin\": %zu, \"seq\": %d}\n", prompt.size(), (int) seq_id);
+             fflush(lf);
+@@ -2894,6 +2917,23 @@
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
++        const bool tail_prompt_batch = prefill_tail_end >= 0 && !batch_in.has_embd() &&
++            batch_in.tokens[0].seq_id == 0 && batch_in.tokens[n_tokens - 1].pos[0] < prefill_tail_end;
++        int32_t draft_first_row = 0;
++        if (tail_prompt_batch) {
++            while (draft_first_row < n_tokens && batch_in.tokens[draft_first_row].pos[0] < prefill_tail_begin) {
++                ++draft_first_row;
++            }
++            if (draft_first_row == n_tokens) {
++                // Pair the first kept token with the previous target state,
++                // even if its predecessor was in an omitted microbatch.
++                const float * last = llama_get_embeddings_nextn_ith(ctx_tgt, n_tokens - 1);
++                std::memcpy(pending_h[0].data(), last, row_bytes);
++                deferred[0].pending = false;
++                verify_h_rows[0] = 0;
++                return true;
++            }
++        }
+ 
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+         if (!is_mem_shared && prefill_lean() && !chain_heads) {
+@@ -2964,7 +3004,8 @@
+             // A stash that is still pending here belongs to an earlier batch: decode it first if this
+             // batch continues it (prompt fed in small ubatches), drop it if the positions overlap
+             // (the server rolled the sequence back and is replaying).
+-            const bool defer = can_defer() && all_ids && n_seq_in_batch == 1 && n_tokens <= this->params.n_max + 1;
++            const bool defer = draft_first_row == 0 && can_defer() && all_ids && n_seq_in_batch == 1 &&
++                               n_tokens <= this->params.n_max + 1;
+ 
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 auto & d = deferred[seq_id];
+@@ -3008,7 +3049,7 @@
+             // TODO:this is generally true, but would be nice to assert it
+             const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+ 
+-            for (int k = 0; k < n_tokens; ++k) {
++            for (int k = draft_first_row; k < n_tokens; ++k) {
+                 const auto & t = batch_in.tokens[k];
+ 
+                 const llama_seq_id seq_id = t.seq_id;
+@@ -3063,12 +3104,15 @@
+                 continue;
+             }
+ 
+-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            // Prompt-only batches only need the row carried into the next
++            // batch. Verification after begin() still keeps every row.
++            const int32_t first_row = tail_prompt_batch ? i_batch_end[seq_id] : i_batch_beg[seq_id];
++            const int32_t n_rows = i_batch_end[seq_id] - first_row + 1;
+             verify_h_rows[seq_id] = n_rows;
+             verify_h[seq_id].resize((size_t) n_rows * n_embd);
+ 
+             for (int32_t i = 0; i < n_rows; ++i) {
+-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
++                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, first_row + i);
+                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+             }
+ 
+@@ -4508,6 +4552,14 @@
+     }
+ }
+ 
++void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos end) {
++    if (spec) {
++        for (auto & impl : spec->impls) {
++            impl->set_prompt_end(seq_id, end);
++        }
++    }
++}
++
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+     bool result = true;
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4282,6 +4282,13 @@
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
++                        if (spec && params_base.speculative.draft.n_prefill_tail > 0) {
++                            const bool supported = slots.size() == 1 && slot.task->need_sampling() &&
++                                                   !input_tokens.has_mtmd && slot.task->n_tokens_shared == 0;
++                            common_speculative_set_prompt_end(spec.get(), slot.id,
++                                    supported ? input_tokens.pos_next() : -1);
++                        }
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1890,7 +1890,7 @@
+     return use_mul_mat_vec_f;
+ }
+ 
+-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool gate_without_bias = false) {
+     if (ggml_cuda_matvec_fusion_disabled(tensor->src[0]->type)) {
+         return false;
+     }
+@@ -1911,8 +1911,8 @@
+     if (cc <= GGML_CUDA_CC_PASCAL) {
+         return false;
+     }
+-    //we only support fusion for ncols_dst = 1
+-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
++    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 &&
++            !(gate_without_bias && ggml_cuda_ptq1_pascal_can_fuse_2col(src0, dst))) {
+         return false;
+     }
+ 
+@@ -6144,7 +6144,8 @@
+                 fusion_data.glu_op     = ggml_get_glu_op(glu);
+                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+ 
+-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
++                const bool gate_without_bias = !fusion_data.x_bias && !fusion_data.gate_bias;
++                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_without_bias)) {
+                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
+                     fused_mul_mat_vec = true;
+                     fused_node_count  = n_ops;
+@@ -6238,7 +6239,8 @@
+                 fusion_data.glu_op     = ggml_get_glu_op(glu);
+                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+ 
+-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
++                const bool gate_without_bias = !fusion_data.x_bias && !fusion_data.gate_bias;
++                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_without_bias)) {
+                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
+                     fused_mul_mat_vec = true;
+                     fused_node_count  = n_ops;
+--- a/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
++++ b/ggml/src/ggml-cuda/mmvq-ptq1_0.cuh
+@@ -290,7 +290,18 @@
+ 
+ // The one-row tile is tuned on sm_86. Other devices keep the four-row baseline,
+ // including Hopper when GGML_CUDA_BATCH_INVARIANT selects this planar path.
+-static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc) {
++static __host__ bool ptq1_0_pascal_fusion_2col_enabled(const int cc) {
++    static const bool enabled = [] {
++        const char * value = std::getenv("GGML_CUDA_PASCAL_PTQ1_FUSION_2COL");
++        return value && std::atoi(value) != 0;
++    }();
++    return enabled && cc == GGML_CUDA_CC_DP4A;
++}
++
++static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc, const bool has_gate = false) {
++    if (has_gate && ncols_dst == 2 && ptq1_0_pascal_fusion_2col_enabled(cc)) {
++        return 2;
++    }
+     if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 860) {
+         return PTQ1_0_PT_ROWS_1;
+     }
+@@ -427,6 +438,13 @@
+                             case GGML_GLU_OP_SWIGLU_OAI:
+                                 result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                 break;
++                            case GGML_GLU_OP_SWIGLU_CLAMP:
++                                if constexpr (ncols == 2) {
++                                    result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
++                                } else {
++                                    result *= gate_value;
++                                }
++                                break;
+                             default:
+                                 result = result * gate_value;
+                                 break;
+@@ -488,6 +506,13 @@
+                         case GGML_GLU_OP_SWIGLU_OAI:
+                             result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                             break;
++                        case GGML_GLU_OP_SWIGLU_CLAMP:
++                            if constexpr (ncols == 2) {
++                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
++                            } else {
++                                result *= gate_value;
++                            }
++                            break;
+                         default:
+                             result = result * gate_value;
+                             break;
+@@ -523,7 +548,7 @@
+         ggml_cuda_batch_invariant())
+ 
+     if (has_fusion) {
+-        GGML_ASSERT(ncols == 1 && "fusion only supported for ncols_dst=1");
++        GGML_ASSERT(ncols == 1 || (ncols == 2 && ROWS == 2 && has_gate));
+         if (has_gate) {
+             PTQ1_0_PT_LAUNCH(true, true);
+         } else {
+@@ -547,7 +572,7 @@
+     }
+     const int device = ggml_cuda_get_device();
+     const int cc = ggml_cuda_info().devices[device].cc;
+-    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc);
++    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc, fusion.gate != nullptr);
+     const size_t smem = ptq1_0_pt_smem_bytes(ncols_x / QK_PTQ1_0, ncols_dst, nrows_x,
+             rows_per_item, fusion.gate != nullptr);
+     if (smem > ggml_cuda_info().devices[device].smpb) {
+@@ -563,7 +588,20 @@
+                         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+             }
+             break;
+-        case 2: mul_mat_vec_ptq1_0_pt_launch<2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
++        case 2:
++            if (rows_per_item == 2) {
++                static const bool announced = [] {
++                    GGML_LOG_INFO("CUDA Pascal PTQ1_0 two-column gate fusion active\n");
++                    return true;
++                }();
++                GGML_UNUSED(announced);
++                mul_mat_vec_ptq1_0_pt_launch<2, 2>(
++                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
++            } else {
++                mul_mat_vec_ptq1_0_pt_launch<2>(
++                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
++            }
++            break;
+         case 3: mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+         case 4: mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+         case 5: mul_mat_vec_ptq1_0_pt_launch<5>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1956,6 +1956,24 @@
+     }
+ }
+ 
++// Match the dedicated planar launcher. Keep the existing graph alias checks.
++bool ggml_cuda_ptq1_pascal_can_fuse_2col(const ggml_tensor * src0, const ggml_tensor * dst) {
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED(src0);
++    GGML_UNUSED(dst);
++    return false;
++#else
++    const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
++    if (!ptq1_0_pascal_fusion_2col_enabled(device.cc) || !ptq1_0_pt_enabled() ||
++            src0->type != GGML_TYPE_PTQ1_0 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
++            src0->ne[0] % QK_PTQ1_0 != 0 || dst->ne[1] != 2 || dst->ne[2] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    const int rows = ptq1_0_pt_rows_per_item_for_cc(2, device.cc, true);
++    return ptq1_0_pt_smem_bytes(src0->ne[0] / QK_PTQ1_0, 2, src0->ne[1], rows, true) <= device.smpb;
++#endif
++}
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -1987,7 +2005,8 @@
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+-        GGML_ASSERT(  ids || dst->ne[1] == 1);
++        GGML_ASSERT(ids || dst->ne[1] == 1 ||
++                (fusion->gate && !fusion->x_bias && !fusion->gate_bias && ggml_cuda_ptq1_pascal_can_fuse_2col(src0, dst)));
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -16,3 +16,5 @@
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+     const int64_t src1_padded_row_size, cudaStream_t stream);
++
++bool ggml_cuda_ptq1_pascal_can_fuse_2col(const ggml_tensor * src0, const ggml_tensor * dst);

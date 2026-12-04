@@ -7,12 +7,14 @@ on:
       - prism-pascal
       - prism-pascal-turbo3
       - prism-pascal-profiles
+      - prism-pascal-experiments
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
       - patches/prism-gdn-sm61.patch
       - patches/prism-turbo3-sm61.patch
       - patches/prism-profile-options.patch
+      - patches/prism-experiments.patch
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
       - scripts/models.example.ini
@@ -62,6 +64,10 @@ jobs:
           [IO.File]::WriteAllText($profilePatch, [IO.File]::ReadAllText($profilePatch).Replace("`r`n", "`n"))
           git -C source apply --check $profilePatch
           git -C source apply $profilePatch
+          $experimentalPatch = (Resolve-Path -LiteralPath 'patches/prism-experiments.patch').ProviderPath
+          [IO.File]::WriteAllText($experimentalPatch, [IO.File]::ReadAllText($experimentalPatch).Replace("`r`n", "`n"))
+          git -C source apply --check $experimentalPatch
+          git -C source apply $experimentalPatch
           git -C source diff --check
           git -C source diff --stat
 
@@ -113,7 +119,7 @@ jobs:
           Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $help = & (Join-Path $PWD 'dist\llama-server.exe') --help | Out-String
-          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill') {
+          foreach ($option in '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail') {
             if (!$help.Contains($option)) { throw "Missing server option $option" }
           }
           @(
