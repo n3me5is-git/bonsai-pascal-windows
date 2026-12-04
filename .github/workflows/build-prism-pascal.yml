@@ -39,8 +39,10 @@ jobs:
           git -C source remote add origin https://github.com/PrismML-Eng/llama.cpp.git
           git -C source fetch --depth 1 origin $env:SOURCE_REV
           git -C source checkout --detach FETCH_HEAD
-          git -C source apply --check ../patches/prism-pascal-sm61.patch
-          git -C source apply ../patches/prism-pascal-sm61.patch
+          $patch = (Resolve-Path -LiteralPath 'patches/prism-pascal-sm61.patch').ProviderPath
+          [IO.File]::WriteAllText($patch, [IO.File]::ReadAllText($patch).Replace("`r`n", "`n"))
+          git -C source apply --check $patch
+          git -C source apply $patch
           git -C source diff --check
           git -C source diff --stat
 
