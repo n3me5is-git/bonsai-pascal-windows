@@ -33,7 +33,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
 -            mmq_supported = turing_mma_available(cc);
 -            break;
 +        case GGML_TYPE_PTQ1_0: {
-+            static const bool pascal_mmq = ggml_cuda_env_flag("GGML_CUDA_PASCAL_PTQ1_MMQ");
++            static const bool pascal_mmq = (std::getenv("GGML_CUDA_PASCAL_PTQ1_MMQ") != nullptr);
 +            mmq_supported = turing_mma_available(cc) ||
 +                (pascal_mmq && cc == GGML_CUDA_CC_DP4A &&
 +                 ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A);
@@ -204,7 +204,7 @@ diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
          dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
          if constexpr (sizeof(T) == sizeof(uint32_t)) {
 -            const bool transpose_dim0 = dim == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-+            static const bool disable_pascal_tile = ggml_cuda_env_flag("GGML_CUDA_PASCAL_DISABLE_CONCAT_TILE");
++            static const bool disable_pascal_tile = (std::getenv("GGML_CUDA_PASCAL_DISABLE_CONCAT_TILE") != nullptr);
 +            const bool use_tile = !disable_pascal_tile ||
 +                ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_DP4A;
 +            const bool transpose_dim0 = use_tile && dim == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
