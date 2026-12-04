@@ -64,13 +64,13 @@ foreach ($test in $tests) {
     if ($Device -eq 'gpu') { $gpuLayers = 99 }
     $context = [Math]::Max(2048,1024*$ParallelSlots)
     $batchTokens = [Math]::Max(1024,512*$ParallelSlots)
-    $arguments = '--host 127.0.0.1 --port {0} -m "{1}" --alias {2} --embeddings -ngl {3} -t 6 -tb 6 -c {4} -b {5} -ub {5} -np {6}' -f $Port, $weights, $test.alias, $gpuLayers, $context, $batchTokens, $ParallelSlots
+    $arguments = '--host 127.0.0.1 --port {0} -m "{1}" --alias {2} --no-warmup --embeddings -ngl {3} -t 6 -tb 6 -c {4} -b {5} -ub {5} -np {6}' -f $Port, $weights, $test.alias, $gpuLayers, $context, $batchTokens, $ParallelSlots
     if ($Device -eq 'cpu') { $arguments += ' --device none' }
     Write-Host ('Loading ' + $test.alias + ' on ' + $Device)
     $process = Start-Process -FilePath $Server -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput ($stem+'.out') -RedirectStandardError ($stem+'.err') -PassThru
     try {
         $ready = $false
-        for ($i=0; $i -lt 60 -and !$ready; $i++) {
+        for ($i=0; $i -lt 120 -and !$ready; $i++) {
             if ($process.HasExited) { throw "Server exited, see $stem.err" }
             try { $ready = (Invoke-RestMethod "$url/health" -TimeoutSec 2).status -eq 'ok' } catch { Start-Sleep -Milliseconds 500 }
         }
