@@ -5,6 +5,7 @@ param(
     [ValidateRange(1, 262144)][int]$Context = 8192,
     [ValidateRange(1, 2048)][int]$MicroBatch = 256,
     [switch]$Ptq1Mmq,
+    [ValidateSet('off','16','32')][string]$GdnChunk = 'off',
     [ValidateSet('q4_0','q8_0','f16')][string]$Cache = 'q4_0',
     [ValidateRange(0, 3)][int]$DraftTokens = 0,
     [ValidateRange(-1, 65536)][int]$HostCacheMiB,
@@ -39,6 +40,7 @@ if ($DraftTokens -gt 0) {
 }
 
 $environment = @{
+    GGML_CUDA_GDN_PASCAL_CHUNK = $GdnChunk
     GGML_CUDA_PASCAL_PTQ1_MMQ = $(if ($Ptq1Mmq) { '1' } else { [NullString]::Value })
     GGML_CUDA_PASCAL_GRAPHS = $(if ($CudaGraphs -in 'decode','force') { $CudaGraphs } else { [NullString]::Value })
     GGML_CUDA_DISABLE_GRAPHS = $(if ($CudaGraphs -eq 'off') { '1' } else { [NullString]::Value })
@@ -53,7 +55,7 @@ try {
     foreach ($name in $environment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
     }
-    Write-Host "PrismML; Ptq1Mmq=$Ptq1Mmq; Cache=$Cache; Draft=$DraftTokens; Context=$Context; CudaGraphs=$CudaGraphs; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
+    Write-Host "PrismML; Ptq1Mmq=$Ptq1Mmq; GdnChunk=$GdnChunk; Cache=$Cache; Draft=$DraftTokens; Context=$Context; CudaGraphs=$CudaGraphs; FastCopy=$FastCopy; ConcatTile=$(-not $DisableConcatTile.IsPresent)"
     & $serverPath @arguments
     if ($LASTEXITCODE -ne 0) { throw "llama-server exited with code $LASTEXITCODE." }
 } finally {
