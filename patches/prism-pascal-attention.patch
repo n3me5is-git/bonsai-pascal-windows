@@ -78,7 +78,7 @@ index bc13eb3..9393e02 100644
      // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
 diff --git a/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 new file mode 100644
-index 0000000..36dd72f
+index 0000000..0623853
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 @@ -0,0 +1,375 @@
@@ -360,7 +360,7 @@ index 0000000..36dd72f
 +                dequantize_V(V_row, tmp_v, 2 * i_VKQ_0 + int(threadIdx.x) * 4);
 +#pragma unroll
 +                for (int jc0 = 0; jc0 < cpw; ++jc0) {
-+                    const float p = ggml_cuda_shfl(p_lane[jc0], r, WARP_SIZE);
++                    const float p = __shfl_sync(0xffffffffu, p_lane[jc0], r, WARP_SIZE);
 +                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 0].x += tmp_v[0].x * p;
 +                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 0].y += tmp_v[0].y * p;
 +                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 1].x += tmp_v[1].x * p;
