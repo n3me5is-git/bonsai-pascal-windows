@@ -84,3 +84,16 @@ In a separate previous-package run, two successive copies of the same 4,984-toke
 The PLE trace confirmed seven next-microbatch read-ahead calls with 2,232–3,656 hinted rows per call. The native version 2 pack occupied 9,764,384,768 bytes and loaded for 40 cacheable target layers. It serves small cache fills while bulk prefill reads GGUF. The adaptive controller sampled all three draft lengths and chose zero in most measured cycles for both requests in the isolated adaptive run. The default configuration for this fixture is the control with the original GGUF and MTP off.
 
 The PLE and sidecar trials produced the same first-request text as the control. The control itself produced different second-request text hashes on its two runs with identical settings. The long-prompt results therefore do not establish bit-for-bit output equivalence.
+
+## Sidecar I/O and PLE storage format
+
+The two control runs read 16.95 and 18.18 GB from the C: logical volume from server start through both requests. The sidecar run read 26.10 GB. At the same logged cache-fill count, the sidecar and the two controls had an expert-cache hit rate of 94.4% and uploaded 8.37–8.39 GB from host memory. The volume counters include other activity on C:. The sidecar reads a separate mapping for small fills, while bulk prefill continues reading the original expert tensors.
+
+A separate test changed only the table in shard 2. A hardlink reused the original 11.88 GB Unsloth UD-IQ2_XXS backbone. The replacement Q2_0 tensor came from the [AtomicChat AD-IQ2-Quality-v3 PLE shard](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/tree/b8bcbe76c3bcf0649c64e0dbb0e7343c8a0d0659/split-ple/AD-IQ2-Quality-v3) and passed SHA-256 verification. Both tables have shape `[128, 160003584]`. This mixed test uses the Unsloth projections. AtomicChat's published quality results apply to their complete release.
+
+| PLE table | Shard size | First prefill, 4,984 tokens | Second prefill, 25,029 tokens | Second decode | Second total | C: reads, both requests |
+|---|---:|---:|---:|---:|---:|---:|
+| Q2_0, experimental | 5.76 GB | 114.18 tok/s | 344.93 tok/s | 22.88 tok/s | 84.80 s | 18.15 GB |
+| Original IQ4_NL | 11.52 GB | 114.40 tok/s | 345.22 tok/s | 21.32 tok/s | 84.82 s | 17.98 GB |
+
+Both runs used package `9d744e7a` with the 32K control settings above. They generated 256 tokens per request. Both returned the three requested literals on the first prompt. On the second prompt, the Q2_0 text included the requested time and circuit but omitted the exact quoted message. IQ4_NL included all three. At the final memory snapshot, available physical RAM was 509 MiB with Q2_0 and 227 MiB with IQ4_NL. These are point-in-time Windows counters. A separate run forcing only the PLE convolution weight onto CUDA measured 354.75 tok/s prefill and 17.57 tok/s decode on the second prompt.
