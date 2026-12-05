@@ -14,8 +14,9 @@ from gguf import GGUFReader
 
 
 ALIGNMENT = 4096
-HEADER = struct.Struct("<8sQ")
-MAGIC = b"PRISMMOE"
+HEADER = struct.Struct("<8sQQ")
+ENTRY = struct.Struct("<64s8Q")
+MAGIC = b"PRISMMO2"
 EXPERT = re.compile(r"blk\.(\d+)\.ffn_(gate_up|gate|up|down)_exps\.weight")
 
 
@@ -64,7 +65,8 @@ def plan_layers(groups):
             stride = int(tensor.n_bytes) // n_experts
             fields.append({
                 "tensor": tensor.name, "shard": path.name, "gguf_offset": int(tensor.data_offset),
-                "type": tensor.tensor_type.name, "shape": shape, "offset": width, "bytes": stride,
+                "type": tensor.tensor_type.name, "type_id": int(tensor.tensor_type),
+                "shape": shape, "offset": width, "bytes": stride,
             })
             width += stride
         record_bytes = aligned(width)
@@ -78,15 +80,26 @@ def plan_layers(groups):
 
 def write_pack(destination, groups, identities, layouts):
     manifest = json.dumps({
-        "version": 1, "alignment": ALIGNMENT, "shards": identities, "layers": layouts,
+        "version": 2, "alignment": ALIGNMENT, "shards": identities, "layers": layouts,
     }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    start = aligned(HEADER.size + len(manifest))
+    entries = []
+    for layout in layouts:
+        for field in layout["tensors"]:
+            name = field["tensor"].encode("ascii")
+            if len(name) >= 64:
+                raise ValueError(f"{field['tensor']}: tensor name is too long")
+            entries.append(ENTRY.pack(
+                name, field["bytes"], layout["offset"], layout["record_bytes"], field["offset"],
+                layout["experts"], *field["shape"][:2], field["type_id"],
+            ))
+    start = aligned(HEADER.size + len(entries) * ENTRY.size + len(manifest))
     temporary = destination.with_name(destination.name + ".partial")
     if destination.exists():
         raise FileExistsError(destination)
     with temporary.open("xb") as target:
         try:
-            target.write(HEADER.pack(MAGIC, len(manifest)))
+            target.write(HEADER.pack(MAGIC, len(entries), start))
+            target.writelines(entries)
             target.write(manifest)
             target.write(bytes(start - target.tell()))
             for layout in layouts:
@@ -120,10 +133,10 @@ def write_pack(destination, groups, identities, layouts):
 
 def verify_samples(path, groups, layouts):
     with path.open("rb") as source:
-        magic, length = HEADER.unpack(source.read(HEADER.size))
-        if magic != MAGIC:
-            raise ValueError("Wrong sidecar signature")
-        start = aligned(HEADER.size + length)
+        magic, count, start = HEADER.unpack(source.read(HEADER.size))
+        if (magic != MAGIC or count != sum(len(layout["tensors"]) for layout in layouts)
+                or start % ALIGNMENT or start < HEADER.size + count * ENTRY.size):
+            raise ValueError("Invalid sidecar header")
         for layout in layouts:
             for expert in sorted({0, layout["experts"] // 2, layout["experts"] - 1}):
                 position = start + layout["offset"] + expert * layout["record_bytes"]

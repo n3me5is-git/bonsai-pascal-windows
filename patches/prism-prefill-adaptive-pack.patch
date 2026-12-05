@@ -1,0 +1,791 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c286a1a..26672cf 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2916,6 +2916,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_io_profile = value;
+         }
+     ).set_env("LLAMA_ARG_MOE_IO_PROFILE"));
++    add_opt(common_arg(
++        {"--ple-prefetch-ahead-mib"}, "N",
++        "read ahead the next Qwen4 text microbatch's mapped PLE rows, within N MiB (0 disables it)",
++        [](common_params & params, int value) {
++            if (value < 0 || value > 256) {
++                throw std::invalid_argument("PLE read-ahead budget must be between 0 and 256 MiB");
++            }
++            params.ple_prefetch_ahead = (size_t) value * 1024 * 1024;
++        }
++    ).set_env("LLAMA_ARG_PLE_PREFETCH_AHEAD_MIB"));
++    add_opt(common_arg(
++        {"--moe-expert-pack"}, "FNAME",
++        "map an optional interleaved host expert sidecar for small cache fills",
++        [](common_params & params, const std::string & value) {
++            params.moe_expert_pack = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_EXPERT_PACK"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+@@ -4439,6 +4456,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.n_max_set = true;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
++    add_opt(common_arg(
++        {"--spec-mtp-adaptive"}, {"--no-spec-mtp-adaptive"},
++        "choose zero, one or two proposals using measured wall time per emitted token (single-slot MTP)",
++        [](common_params & params, bool value) {
++            params.speculative.mtp_adaptive = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_MTP_ADAPTIVE"));
+     add_opt(common_arg(
+         {"--spec-draft-n-min"}, "N",
+         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
+diff --git a/common/common.cpp b/common/common.cpp
+index ce8c9cb..c79f0fa 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1806,6 +1806,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_stage_size = params.moe_stage_size;
+     cparams.moe_prefill_pipeline = params.moe_prefill_pipeline;
+     cparams.moe_io_profile = params.moe_io_profile;
++    cparams.ple_prefetch_ahead = params.ple_prefetch_ahead;
++    cparams.moe_expert_pack = params.moe_expert_pack.empty() ? nullptr : params.moe_expert_pack.c_str();
+ 
+     return cparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index 478ab72..e3c80fb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -397,6 +397,7 @@ struct common_params_speculative_ngram_cache {
+ 
+ struct common_params_speculative {
+     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
++    bool mtp_adaptive = false;
+ 
+     double synth_len = -1.0;
+     std::vector<double> synth_rates;
+@@ -639,6 +640,8 @@ struct common_params {
+     size_t moe_stage_size = 0;
+     bool moe_prefill_pipeline = false;
+     bool moe_io_profile = false;
++    size_t ple_prefetch_ahead = 0;
++    std::string moe_expert_pack;
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/include/llama.h b/include/llama.h
+index dfc2861..dca9b14 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -417,6 +417,8 @@ extern "C" {
+         size_t moe_stage_size;    // pinned host staging bytes per GPU for MoE cache fills, 0 = disabled [EXPERIMENTAL]
+         bool moe_prefill_pipeline; // enqueue resident expert copies before staging host misses [EXPERIMENTAL]
+         bool moe_io_profile;       // report routing waits and transfer volumes [EXPERIMENTAL]
++        size_t ple_prefetch_ahead; // limit in bytes for Qwen4 PLE read-ahead, zero disables it [EXPERIMENTAL]
++        const char * moe_expert_pack; // optional file-backed, interleaved MoE records [EXPERIMENTAL]
+ 
+         // Abort callback
+         // if it returns true, execution of llama_decode() will be aborted
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7d25317..3faf3da 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -22,6 +22,7 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
++#include <future>
+ #include <limits>
+ #include <numeric>
+ #include <stdexcept>
+@@ -389,6 +390,7 @@ llama_context::llama_context(
+     cparams.moe_stage_size = params.moe_stage_size;
+     cparams.moe_prefill_pipeline = params.moe_prefill_pipeline;
+     cparams.moe_io_profile = params.moe_io_profile;
++    cparams.ple_prefetch_ahead = params.ple_prefetch_ahead;
+ 
+     // initialized later
+     cparams.pipeline_parallel = false;
+@@ -606,9 +608,14 @@ llama_context::llama_context(
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+ 
++        const char * expert_pack = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_pack : nullptr;
++        if (expert_pack && *expert_pack && cparams.moe_cache_size == 0) {
++            throw std::runtime_error("--moe-expert-pack requires a nonzero GPU expert cache");
++        }
+         if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft,
+-                    cparams.moe_cache_size, cparams.moe_prefetch_size, cparams.moe_stage_size, cparams.moe_io_profile);
++                    cparams.moe_cache_size, cparams.moe_prefetch_size, cparams.moe_stage_size, cparams.moe_io_profile,
++                    expert_pack);
+         } else if (cparams.moe_stage_size > 0) {
+             LLAMA_LOG_WARN("%s: --moe-stage-mib requires a nonzero GPU expert cache\n", __func__);
+         }
+@@ -2438,9 +2445,40 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     int64_t n_outputs_prev = 0;
+     int64_t n_tokens_prev  = 0;
+ 
++    const auto * ple_batches = model.arch == LLM_ARCH_QWEN4EXP &&
++            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.ple_prefetch_ahead > 0 &&
++            n_tokens_all > cparams.n_ubatch
++            ? dynamic_cast<const llama_memory_hybrid_context *>(mctx.get()) : nullptr;
++    std::future<size_t> ple_prefetch;
++    auto finish_ple_prefetch = [&]() {
++        try {
++            const size_t rows = ple_prefetch.get();
++            LLAMA_LOG_DEBUG("%s: PLE lookahead submitted %zu row hints\n", __func__, rows);
++        } catch (const std::exception & e) {
++            LLAMA_LOG_DEBUG("%s: PLE lookahead skipped: %s\n", __func__, e.what());
++        }
++    };
++
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
++        if (ple_batches) {
++            if (ple_prefetch.valid() && ple_prefetch.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
++                finish_ple_prefetch();
++            }
++            if (!ple_prefetch.valid()) {
++                if (const auto * next = ple_batches->peek_next_ubatch()) {
++                    try {
++                        ple_prefetch = std::async(std::launch::async, [this, ahead = *next]() {
++                            return llama_qwen4_prefetch_ple(model, ahead, cparams.ple_prefetch_ahead);
++                        });
++                    } catch (const std::exception & e) {
++                        LLAMA_LOG_DEBUG("%s: could not start PLE lookahead: %s\n", __func__, e.what());
++                    }
++                }
++            }
++        }
++
+         // count the outputs in this ubatch
+         {
+             int32_t n_outputs_new = 0;
+@@ -2677,6 +2715,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+ 
++    if (ple_prefetch.valid()) {
++        finish_ple_prefetch();
++    }
++
+     if (nextn_dbuf && nextn_backend) {
+         const int k = (int) (nextn_gen & 1);
+         if (!nextn_ev[k]) {
+@@ -4627,6 +4669,8 @@ llama_context_params llama_context_default_params() {
+         /*.moe_stage_size              =*/ 0,
+         /*.moe_prefill_pipeline        =*/ false,
+         /*.moe_io_profile               =*/ false,
++        /*.ple_prefetch_ahead           =*/ 0,
++        /*.moe_expert_pack              =*/ nullptr,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+         /*.embeddings                  =*/ false,
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 3b66d6d..142ae30 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -77,6 +77,7 @@ struct llama_cparams {
+     size_t moe_stage_size;
+     bool moe_prefill_pipeline;
+     bool moe_io_profile;
++    size_t ple_prefetch_ahead;
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index bbd4bee..b3a4ab6 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -274,6 +274,10 @@ const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
+     return ubatches[i_next];
+ }
+ 
++const llama_ubatch * llama_memory_hybrid_context::peek_next_ubatch() const {
++    return i_next + 1 < ubatches.size() ? &ubatches[i_next + 1] : nullptr;
++}
++
+ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
+     return static_cast<const llama_kv_cache_context *>(ctx_attn.get());
+ }
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 484eafb..f9b55b0 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -119,6 +119,7 @@ public:
+ 
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
++    const llama_ubatch * peek_next_ubatch() const;
+ 
+     //
+     // llama_memory_hybrid_context
+diff --git a/src/llama-model.h b/src/llama-model.h
+index c09fd10..423e874 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -16,6 +16,10 @@
+ 
+ struct llama_cparams;
+ struct llama_ubatch;
++struct llama_model;
++
++// Hints only rows with predecessors contained in the supplied text microbatch.
++size_t llama_qwen4_prefetch_ple(const llama_model & model, const llama_ubatch & ubatch, size_t budget);
+ struct llama_model_loader;
+ struct llama_model;
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index e1d8ef2..f98ec13 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
+ #include <cmath>
+ #include <stdexcept>
+@@ -15,6 +16,102 @@
+ 
+ namespace {
+ 
++// Lossless expert sidecar. Addresses describe one field inside a page-aligned expert record.
++class moe_expert_pack {
++public:
++    struct field {
++        size_t bytes;
++        size_t layer;
++        size_t stride;
++        size_t offset;
++        size_t count;
++        size_t ne0;
++        size_t ne1;
++        size_t type;
++    };
++
++    explicit moe_expert_pack(const char * path) {
++        constexpr size_t header_size = 24;
++        constexpr size_t name_size = 64;
++        constexpr size_t alignment = 4096;
++        std::array<uint8_t, name_size + 8*8> encoded;
++        llama_file file(path, "rb");
++        if (file.size() < header_size) {
++            throw std::runtime_error("truncated MoE expert pack");
++        }
++        file.read_raw(encoded.data(), header_size);
++        const uint64_t count = read_le(encoded.data() + 8);
++        const uint64_t data_start = read_le(encoded.data() + 16);
++        if (std::memcmp(encoded.data(), "PRISMMO2", 8) != 0 || count == 0 || count > 65536 ||
++                data_start >= file.size() || data_start % alignment || data_start < header_size ||
++                count > (data_start - header_size) / encoded.size()) {
++            throw std::runtime_error("invalid MoE expert pack header");
++        }
++        const size_t data_size = file.size() - (size_t) data_start;
++        for (size_t i = 0; i < count; ++i) {
++            file.read_raw(encoded.data(), encoded.size());
++            const auto * name = reinterpret_cast<const char *>(encoded.data());
++            const auto * end = static_cast<const char *>(std::memchr(name, 0, name_size));
++            std::array<size_t, 8> values;
++            for (size_t j = 0; j < values.size(); ++j) {
++                const uint64_t value = read_le(encoded.data() + name_size + j*8);
++                if (value > SIZE_MAX) {
++                    throw std::runtime_error("MoE expert pack entry exceeds address space");
++                }
++                values[j] = (size_t) value;
++            }
++            const field f = { values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7] };
++            if (!end || end == name || f.bytes == 0 || f.count == 0 || f.layer >= data_size ||
++                    f.layer % alignment || f.stride == 0 || f.stride % alignment ||
++                    f.offset >= f.stride || f.bytes > f.stride - f.offset ||
++                    f.count > (data_size - f.layer) / f.stride) {
++                throw std::runtime_error("invalid MoE expert pack entry");
++            }
++            if (!fields.emplace(std::string(name, end), f).second) {
++                throw std::runtime_error("duplicate tensor in MoE expert pack");
++            }
++        }
++        mapping = std::make_unique<llama_mmap>(&file, 0);
++        data = static_cast<const uint8_t *>(mapping->addr()) + data_start;
++    }
++
++    const uint8_t * record(const field & f, size_t expert) const {
++        return data + f.layer + expert*f.stride;
++    }
++
++    const field * find(const ggml_tensor * tensor) const {
++        const auto it = fields.find(tensor->name);
++        if (it == fields.end()) {
++            return nullptr;
++        }
++        const auto & f = it->second;
++        if (f.bytes != tensor->nb[2] || f.ne0 != (size_t) tensor->ne[0] || f.ne1 != (size_t) tensor->ne[1] ||
++                f.count != (size_t) tensor->ne[2] || f.type != (size_t) tensor->type) {
++            throw std::runtime_error(format("MoE expert pack metadata disagrees with GGUF tensor %s", tensor->name));
++        }
++        const auto * original = static_cast<const uint8_t *>(tensor->data);
++        for (size_t expert : {size_t(0), f.count / 2, f.count - 1}) {
++            if (std::memcmp(record(f, expert) + f.offset, original + expert*f.bytes, f.bytes) != 0) {
++                throw std::runtime_error(format("MoE expert pack bytes disagree with GGUF tensor %s", tensor->name));
++            }
++        }
++        return &f;
++    }
++
++private:
++    static uint64_t read_le(const uint8_t * bytes) {
++        uint64_t value = 0;
++        for (unsigned i = 0; i < 8; ++i) {
++            value |= (uint64_t) bytes[i] << (8*i);
++        }
++        return value;
++    }
++
++    std::unordered_map<std::string, field> fields;
++    std::unique_ptr<llama_mmap> mapping;
++    const uint8_t * data = nullptr;
++};
++
+ // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
+ // slot_map[il][e] is the slot of expert e of layer il, -1 if not cached, the host slot map tensor
+ // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
+@@ -288,6 +385,7 @@ struct llama_moe_cache::impl {
+         int32_t ig = -1;                    // -1 if the layer is not cached
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
++        std::vector<const moe_expert_pack::field *> packed;
+     };
+ 
+     struct binding {
+@@ -307,6 +405,8 @@ struct llama_moe_cache::impl {
+     int32_t n_expert_used;
+     const size_t prefetch_size;
+     const bool profile;
++    std::unique_ptr<moe_expert_pack> pack;
++    size_t packed_fills = 0;
+     llama_moe_io_profile io;
+ 
+     stats stats_small; // up to 8 tokens per ubatch
+@@ -331,7 +431,7 @@ struct llama_moe_cache::impl {
+     ggml_context_ptr ctx_views;
+ 
+     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+-            size_t size, size_t prefetch_size, size_t stage_size, bool profile) :
++            size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path) :
+             n_expert_used(model.hparams.n_expert_used_max()), prefetch_size(prefetch_size), profile(profile),
+             layers(model.layers.size()) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+@@ -351,6 +451,9 @@ struct llama_moe_cache::impl {
+         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
+             throw std::runtime_error("MoE cache requires a MoE model");
+         }
++        if (pack_path && *pack_path && !model.hparams.no_alloc) {
++            pack = std::make_unique<moe_expert_pack>(pack_path);
++        }
+ 
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+@@ -468,6 +571,7 @@ struct llama_moe_cache::impl {
+         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
+ 
++        size_t packed_layers = 0;
+         for (size_t ig = 0; ig < groups.size(); ++ig) {
+             group & g = groups[ig];
+             if (g.n_slots == 0) {
+@@ -484,6 +588,25 @@ struct llama_moe_cache::impl {
+                 layer & l = layers[il];
+                 l.ig      = (int32_t) ig;
+                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
++                if (pack) {
++                    for (const auto * expert : l.experts) {
++                        if (const auto * field = pack->find(expert)) {
++                            l.packed.push_back(field);
++                        }
++                    }
++                    if (!l.packed.empty() && l.packed.size() != l.experts.size()) {
++                        throw std::runtime_error(format("incomplete MoE expert pack for layer %d", il));
++                    }
++                    if (!l.packed.empty()) {
++                        const auto * first = l.packed.front();
++                        for (const auto * field : l.packed) {
++                            if (field->layer != first->layer || field->stride != first->stride) {
++                                throw std::runtime_error(format("inconsistent MoE expert pack for layer %d", il));
++                            }
++                        }
++                        ++packed_layers;
++                    }
++                }
+                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                     ggml_tensor * bank   = g.banks[ip];
+                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots, bank->nb[1], bank->nb[2], 0);
+@@ -497,6 +620,12 @@ struct llama_moe_cache::impl {
+             }
+             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+         }
++        if (pack) {
++            if (packed_layers == 0) {
++                throw std::runtime_error("MoE expert pack has no tensors in the GPU expert cache");
++            }
++            LLAMA_LOG_INFO("%s: MoE expert pack validated for %zu cacheable layers\n", __func__, packed_layers);
++        }
+ 
+         if (model.hparams.no_alloc) {
+             // only used to measure the memory use, see llama_context::memory_breakdown
+@@ -749,14 +878,25 @@ struct llama_moe_cache::impl {
+         if (prefetch_size > 0 && !fills.empty()) {
+             llama_memory_ranges ranges;
+             size_t left = prefetch_size;
+-            for (const auto * w : l.experts) {
+-                const auto * base = static_cast<const uint8_t *>(w->data);
++            if (!l.packed.empty()) {
++                const auto & field = *l.packed.front();
+                 for (const auto & fill : fills) {
+-                    if (left < w->nb[2]) {
++                    if (left < field.stride) {
+                         break;
+                     }
+-                    ranges.push_back({base + fill.expert * w->nb[2], w->nb[2]});
+-                    left -= w->nb[2];
++                    ranges.push_back({pack->record(field, fill.expert), field.stride});
++                    left -= field.stride;
++                }
++            } else {
++                for (const auto * w : l.experts) {
++                    const auto * base = static_cast<const uint8_t *>(w->data);
++                    for (const auto & fill : fills) {
++                        if (left < w->nb[2]) {
++                            break;
++                        }
++                        ranges.push_back({base + fill.expert * w->nb[2], w->nb[2]});
++                        left -= w->nb[2];
++                    }
+                 }
+             }
+             const int64_t hint_t0 = profile ? ggml_time_us() : 0;
+@@ -769,20 +909,33 @@ struct llama_moe_cache::impl {
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+         size_t bytes = 0;
+-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-            const ggml_tensor * w    = l.experts[ip];
+-            ggml_tensor       * bank = g.banks[ip];
+-            const size_t expert_size = w->nb[2];
+-            for (size_t i = 0; i < fills.size();) {
+-                size_t n = 1;
+-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+-                    n++;
++        if (!l.packed.empty()) {
++            const auto & record_layout = *l.packed.front();
++            for (const auto & fill : fills) {
++                const auto * record = pack->record(record_layout, fill.expert);
++                for (size_t ip = 0; ip < l.packed.size(); ++ip) {
++                    const auto & field = *l.packed[ip];
++                    upload(dev, g.banks[ip], record + field.offset, fill.slot*field.bytes, field.bytes, field.bytes);
++                    bytes += field.bytes;
++                }
++            }
++            packed_fills += fills.size();
++        } else {
++            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                const ggml_tensor * w    = l.experts[ip];
++                ggml_tensor       * bank = g.banks[ip];
++                const size_t expert_size = w->nb[2];
++                for (size_t i = 0; i < fills.size();) {
++                    size_t n = 1;
++                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
++                        n++;
++                    }
++                    const size_t size = n*expert_size;
++                    const auto * source = static_cast<const uint8_t *>(w->data) + fills[i].expert*expert_size;
++                    upload(dev, bank, source, fills[i].slot*expert_size, size, expert_size);
++                    bytes += size;
++                    i += n;
+                 }
+-                const size_t size = n*expert_size;
+-                const auto * source = static_cast<const uint8_t *>(w->data) + fills[i].expert*expert_size;
+-                upload(dev, bank, source, fills[i].slot*expert_size, size, expert_size);
+-                bytes += size;
+-                i += n;
+             }
+         }
+ 
+@@ -817,6 +970,9 @@ struct llama_moe_cache::impl {
+         };
+         log("ubatch <= 8", stats_small);
+         log("ubatch  > 8", stats_large);
++        if (pack) {
++            LLAMA_LOG_INFO("llama_moe_cache: %zu experts uploaded from the pack\n", packed_fills);
++        }
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
+@@ -824,8 +980,8 @@ struct llama_moe_cache::impl {
+ };
+ 
+ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+-        size_t size, size_t prefetch_size, size_t stage_size, bool profile) :
+-    pimpl(new impl(model, backends, bufts, size, prefetch_size, stage_size, profile)) {
++        size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path) :
++    pimpl(new impl(model, backends, bufts, size, prefetch_size, stage_size, profile, pack_path)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 34cf1b5..e286a35 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -29,7 +29,7 @@ public:
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends,
+             const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, size_t prefetch_size,
+-            size_t stage_size, bool profile);
++            size_t stage_size, bool profile, const char * pack_path);
+     ~llama_moe_cache();
+ 
+     // the device that caches layer il
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index a3050d3..93667f3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1332,6 +1332,63 @@ public:
+     std::vector<llama_token> prev;
+ };
+ 
++template<typename Previous>
++static void qwen4exp_ple_indices(const llama_hparams & hparams, llama_token token, Previous previous_at, int32_t * rows) {
++    const int64_t eos = hparams.ple_eos_token_id;
++    const int64_t per_gram = hparams.ple_heads_per_ngram;
++    uint64_t mixed = (uint64_t) token * hparams.ple_layer_multipliers[0];
++    bool cut = false;
++    for (int64_t s = 1; s < hparams.ple_ngram_size; ++s) {
++        const llama_token prev = cut ? LLAMA_TOKEN_NULL : previous_at(s);
++        cut = cut || prev < 0 || prev == eos;
++        mixed ^= (uint64_t) (cut ? eos : prev) * hparams.ple_layer_multipliers[s];
++        const int64_t base = (s - 1) * per_gram;
++        for (int64_t g = 0; g < per_gram; ++g) {
++            const int64_t head = base + g;
++            rows[head] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[head] + hparams.ple_head_offsets[head]);
++        }
++    }
++}
++
++size_t llama_qwen4_prefetch_ple(const llama_model & model, const llama_ubatch & ubatch, size_t budget) {
++    const auto * ple = model.per_layer_tok_embd;
++    if (!ple || !model.can_prefetch.count(ple) || !ubatch.token || ubatch.is_mixed() ||
++            ubatch.n_seqs_unq != 1 || !ubatch.pos) {
++        return 0;
++    }
++    const auto & hparams = model.hparams;
++    if (hparams.ple_ngram_size < 2 || hparams.ple_n_heads == 0) {
++        return 0;
++    }
++    const uint32_t first = hparams.ple_ngram_size - 1;
++    if (ubatch.n_tokens <= first) {
++        return 0;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (ubatch.n_seq_id[i] != 1 || (i > 0 && ubatch.pos[i] != ubatch.pos[i - 1] + 1)) {
++            return 0;
++        }
++    }
++    // Both ends of a row may need alignment in the page-cache hint.
++    const size_t max_rows = budget / (ple->nb[1] + 8190);
++    if (max_rows == 0) {
++        return 0;
++    }
++    const size_t heads = hparams.ple_n_heads;
++    std::vector<int32_t> rows((ubatch.n_tokens - first) * heads);
++    for (uint32_t i = first; i < ubatch.n_tokens; ++i) {
++        qwen4exp_ple_indices(hparams, ubatch.token[i], [&](int64_t before) { return ubatch.token[i - before]; },
++                rows.data() + (i - first) * heads);
++    }
++    std::sort(rows.begin(), rows.end());
++    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
++    if (rows.size() > max_rows) {
++        rows.resize(max_rows);
++    }
++    llama_prefetch_rows(ple, rows.data(), rows.size());
++    return rows.size();
++}
++
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const auto & hparams = model.hparams;
+ 
+@@ -1349,8 +1406,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const int64_t n_tokens = ubatch->n_tokens;
+     const int64_t n_gram   = hparams.ple_ngram_size;
+     const int64_t n_heads  = hparams.ple_n_heads;
+-    const int64_t per_gram = hparams.ple_heads_per_ngram;
+-    const int64_t eos      = hparams.ple_eos_token_id;
+     const int64_t n_prev   = n_gram - 1;
+ 
+     std::vector<int32_t> idx(n_heads * n_tokens);
+@@ -1366,31 +1421,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     mctx->get_prev_tokens(*ubatch, n_prev, prev);
+ 
+     for (int64_t i = 0; i < n_tokens; ++i) {
+-        // an EOS in the window resets everything at or before it
+-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+-        // the EOS of the token itself does not cut its own context, as in the reference
+-        std::vector<int64_t> ctx(n_gram);
+-        ctx[0] = tok_of(i);
+-        bool cut = false;
+-        for (int64_t s = 1; s < n_gram; ++s) {
+-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
+-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
+-            cut = cut || t < 0 || t == eos;
+-            ctx[s] = cut ? eos : t;
+-        }
+-
+-        for (int64_t n = 2; n <= n_gram; ++n) {
+-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+-            for (int64_t j = 1; j < n; ++j) {
+-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+-            }
+-            const int64_t base = (n - 2) * per_gram;
+-            for (int64_t g = 0; g < per_gram; ++g) {
+-                const int64_t h_i = base + g;
+-                idx[i * n_heads + h_i] =
+-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+-            }
+-        }
++        // The KV predecessor list is oldest-first. An EOS or missing token cuts the history.
++        qwen4exp_ple_indices(hparams, tok_of(i), [&](int64_t before) { return prev[i*n_prev + n_prev - before]; },
++                idx.data() + i*n_heads);
+     }
+ 
+     {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dbd5abe..77b335d 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -23,6 +23,7 @@
+ #include "base64.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cinttypes>
+ #include <deque>
+@@ -264,6 +265,48 @@ struct server_mmproj_on_demand {
+     size_t reserve = 0;
+ };
+ 
++struct server_mtp_rate {
++    struct measurement {
++        int samples = 0;
++        double elapsed = 0.0;
++        double tokens = 0.0;
++    };
++    std::array<measurement, 3> sizes;
++    int arm = -1;
++    uint64_t tokens_before = 0;
++    int64_t start_us = 0;
++    uint32_t cycles = 0;
++
++    int next(int limit, uint64_t generated, int64_t now) {
++        if (arm >= 0 && generated > tokens_before) {
++            auto & m = sizes[arm];
++            m.elapsed = 0.875*m.elapsed + (double) (now - start_us);
++            m.tokens  = 0.875*m.tokens + (double) (generated - tokens_before);
++            ++m.samples;
++        }
++
++        const int last = std::min(limit, 2);
++        arm = 0;
++        for (int n = 1; n <= last; ++n) {
++            const auto & candidate = sizes[n];
++            const auto & best = sizes[arm];
++            if (candidate.samples < 8 || best.samples < 8) {
++                if (candidate.samples < best.samples) {
++                    arm = n;
++                }
++            } else if (candidate.elapsed*best.tokens < 0.97*best.elapsed*candidate.tokens) {
++                arm = n;
++            }
++        }
++        if (++cycles % 32 == 0) {
++            arm = (cycles / 32) % (last + 1);
++        }
++        start_us = now;
++        tokens_before = generated;
++        return arm;
++    }
++};
++
+ struct server_slot {
+     int id;
+ 
+@@ -425,11 +468,14 @@ struct server_slot {
+     // this is for printing timings with slot progress, not part of metrics
+     int64_t t_print_last = 0;
+     int32_t n_gen_last = 0;
++    bool mtp_adaptive = false;
++    server_mtp_rate mtp_rate;
+ 
+     void reset() {
+         SLT_DBG(*this, "%s", "\n");
+ 
+         spec_is_replay = false;
++        mtp_rate = {};
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -1580,8 +1626,13 @@ private:
+                 std::back_inserter(spec_types_requested),
+                 [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+ 
++        bool mtp_adaptive = false;
+         if (spec) {
+             const auto spec_types_active = common_speculative_get_types(spec.get());
++            mtp_adaptive = params_base.speculative.mtp_adaptive && params_base.n_parallel == 1 &&
++                spec_types_active.size() == 1 && spec_types_active.front() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
++                !params_base.speculative.has_synth() && params_base.speculative.draft.n_min <= 1 &&
++                common_speculative_n_max(spec.get()) > 0;
+             SRV_INF("speculative decoding enabled: %s\n",
+                     common_speculative_type_name_str(spec_types_active).c_str());
+ 
+@@ -1614,6 +1665,12 @@ private:
+             return false;
+         }
+ 
++        if (mtp_adaptive) {
++            SRV_INF("%s", "adaptive MTP enabled (0 to 2 proposals)\n");
++        } else if (params_base.speculative.mtp_adaptive) {
++            SRV_WRN("%s", "adaptive MTP requires one slot with only MTP, real acceptance and draft minimum <= 1\n");
++        }
++
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             server_slot & slot = slots[i];
+ 
+@@ -1622,6 +1679,7 @@ private:
+             slot.ctx_dft = ctx_dft;
+             slot.mem.init(ctx_tgt, ctx_dft);
+             slot.spec    = spec.get();
++            slot.mtp_adaptive = mtp_adaptive;
+             slot.spec_depth_max = params_base.speculative.draft.n_depth_max;
+             slot.n_ctx   = n_ctx_slot();
+ 
+@@ -3897,7 +3955,16 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (slot.mtp_adaptive && n_draft_max > 0 && slot.spec_draft.empty()) {
++                    n_draft_max = slot.mtp_rate.next(std::min(n_draft_max, common_speculative_n_max(spec.get())),
++                            slot.stats.n_gen, ggml_time_us());
++                    if (slot.mtp_rate.cycles % 128 == 0) {
++                        const auto & sizes = slot.mtp_rate.sizes;
++                        SLT_INF(slot, "adaptive MTP length=%d samples[0,1,2]=%d,%d,%d\n",
++                                n_draft_max, sizes[0].samples, sizes[1].samples, sizes[2].samples);
++                    }
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
