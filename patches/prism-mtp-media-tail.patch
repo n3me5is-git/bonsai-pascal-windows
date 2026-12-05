@@ -1,0 +1,60 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -352,5 +352,6 @@
+     int32_t n_window = 0;
+     int32_t n_prefill_tail = 0; // 0 ingests the full prompt into the drafter
++    bool skip_media = false;   // keep only the target's last hidden row from an embedding-only batch
+ 
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4458,6 +4458,12 @@
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW"));
+ 
++    add_opt(common_arg(
++        {"--spec-draft-skip-media"},
++        "experimental single-slot MTP: restart a separate drafter after media without storing the media embeddings in its cache",
++        [](common_params & params) { params.speculative.draft.skip_media = true; }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
++
+     add_opt(common_arg(
+         {"--spec-draft-p-split", "--draft-p-split"}, "P",
+         string_format("speculative decoding split probability (default: %.2f)", (double)params.speculative.draft.p_split),
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2916,6 +2916,33 @@
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
++        // A Qwen M-RoPE image may consume thousands of KV cells at one
++        // temporal position. Position-based eviction cannot bound those
++        // cells. Only the target needs the complete image for verification.
++        if (this->params.skip_media && n_seq == 1 && !is_mem_shared &&
++                batch_in.has_embd() && !batch_in.has_token() && i_batch_end[0] >= 0) {
++            auto * mem_dft = llama_get_memory(ctx_dft);
++            if (llama_memory_seq_pos_max(mem_dft, 0) >= 0) {
++                if (!llama_memory_seq_rm(mem_dft, 0, -1, -1)) {
++                    SPC_ERR("%s", "failed to reset draft memory for a media batch\n");
++                    return false;
++                }
++                SPC_INF("%s", "resetting MTP draft memory before media; target context is retained\n");
++            }
++            auto & d = deferred[0];
++            d.pending = false;
++            d.lean = false;
++            d.n_valid = 0;
++            verify_h_rows[0] = 0;
++            const float * last = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[0]);
++            if (last == nullptr) {
++                SPC_ERR("%s", "target hidden row unavailable after media\n");
++                return false;
++            }
++            std::memcpy(pending_h[0].data(), last, row_bytes);
++            return true;
++        }
++
+         const bool tail_prompt_batch = prefill_tail_end >= 0 && !batch_in.has_embd() &&
+             batch_in.tokens[0].seq_id == 0 && batch_in.tokens[n_tokens - 1].pos[0] < prefill_tail_end;
+         int32_t draft_first_row = 0;
