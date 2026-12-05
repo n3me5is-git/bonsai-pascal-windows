@@ -59,6 +59,28 @@ The offline `scripts/pack-moe-experts.py` utility uses Python 3.10+ and the upst
 python .\scripts\pack-moe-experts.py --out .\qwen4-experts-sample.bin --layers 0 -- .\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf .\Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf
 ```
 
-The file has an indexed header, 4 KiB aligned records, and the original quantized gate, up and down expert bytes. The utility checks first, middle and last expert samples before making the pack available. The prototype is for layout validation. The Prism benchmark currently reads its original GGUF shards.
+The first prototype had an indexed header, 4 KiB aligned records, and the original quantized gate, up and down expert bytes. The utility checked first, middle and last expert samples before making the pack available. The GPU measurements above used the original GGUF shards.
 
 The test on the real Blueworker GGUF packed layers 0 and 1, each with 256 experts. Each aligned record is 843,776 bytes and the resulting test pack is 432,017,408 bytes. The sampled expert slices matched their source bytes.
+
+## Adaptive MTP, PLE read-ahead and native expert sidecar
+
+[Actions run 47538987750](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47538987750) built package `9d744e7a` with CUDA 12.4.1 and native `sm_61` code. Blueworker used the C: NVMe, the same Qwen4 split GGUF, 32,768 context, 4,096 logical batch, 2,048 microbatch, Turbo3 attention, Q8 QSA index, GDN 16, decode CUDA graphs, a 4 GiB expert cache, 4 MiB expert read-ahead and 16 MiB expert staging. Each process evaluated a synthetic Italian prompt of 4,984 tokens followed by one of 25,029 tokens, with prompt reuse disabled and 256 generated tokens per request. The Windows file cache was left in its normal state.
+
+| Profile | First prefill | First decode | Second prefill | Second decode | Second end-to-end |
+|---|---:|---:|---:|---:|---:|
+| Current control | 113.81 tok/s | 18.24 tok/s | 360.76 tok/s | 22.66 tok/s | 80.92 s |
+| PLE read-ahead, 32 MiB | 114.78 tok/s | 19.52 tok/s | 351.88 tok/s | 21.70 tok/s | 83.48 s |
+| Native expert sidecar | 104.20 tok/s | 13.57 tok/s | 282.71 tok/s | 20.77 tok/s | 102.26 s |
+| Adaptive MTP, max 2 | 89.77 tok/s | 14.24 tok/s | 274.51 tok/s | 13.36 tok/s | 113.06 s |
+| All three options | 90.64 tok/s | 10.05 tok/s | 240.41 tok/s | 9.10 tok/s | 133.52 s |
+| Current control, repeat | 99.67 tok/s | 20.72 tok/s | 354.95 tok/s | 23.00 tok/s | 82.10 s |
+| PLE read-ahead, 32 MiB, repeat | 109.16 tok/s | 15.80 tok/s | 343.24 tok/s | 21.41 tok/s | 85.42 s |
+
+Both adaptive profiles used a 512-token draft tail and a 1,024-token draft window. In the previous package, a matched control with fixed MTP 1 reached 330.10 tok/s prefill and 19.07 tok/s decode for the second request. Fixed MTP 2 reached 283.64 and 17.08 tok/s. The previous package without MTP reached 374.02 and 22.99 tok/s with 13 cached prompt tokens in that second request.
+
+In a separate previous-package run, two successive copies of the same 4,984-token prompt measured 91.43 and 303.63 tok/s prefill. Both had zero cached prompt tokens. Prefill took 54.51 and 16.41 s respectively. The repeated prompt demonstrates the effect of warming the process and memory caches even when all tokens are recomputed.
+
+The PLE trace confirmed seven next-microbatch read-ahead calls with 2,232–3,656 hinted rows per call. The native version 2 pack occupied 9,764,384,768 bytes and loaded for 40 cacheable target layers. It serves small cache fills while bulk prefill reads GGUF. The adaptive controller sampled all three draft lengths and chose zero in most measured cycles for both requests in the isolated adaptive run. The default configuration for this fixture is the control with the original GGUF and MTP off.
+
+The PLE and sidecar trials produced the same first-request text as the control. The control itself produced different second-request text hashes on its two runs with identical settings. The long-prompt results therefore do not establish bit-for-bit output equivalence.
