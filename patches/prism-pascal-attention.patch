@@ -1,0 +1,707 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 26672cf..5d162ac 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1330,6 +1330,12 @@ static void apply_pascal_profile(const common_params_pascal_profile & profile) {
+     if (!profile.concat_tile.empty()) {
+         set_pascal_profile_env("GGML_CUDA_PASCAL_DISABLE_CONCAT_TILE", profile.concat_tile == "off" ? "1" : nullptr);
+     }
++    if (!profile.qsa_sparse.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_QSA_SPARSE", profile.qsa_sparse == "on" ? "1" : "0");
++    }
++    if (!profile.dp4a_attn.empty()) {
++        set_pascal_profile_env("GGML_CUDA_PASCAL_DP4A_ATTN", profile.dp4a_attn == "on" ? "1" : "0");
++    }
+     if (!profile.mtp_prefill.empty()) {
+         set_pascal_profile_env("LLAMA_MTP_PREFILL_LEAN", profile.mtp_prefill == "lean" ? "1" : nullptr);
+         set_pascal_profile_env("LLAMA_MTP_KV_ONLY", profile.mtp_prefill == "kv-only" || profile.mtp_prefill == "lean" ? "1" : nullptr);
+@@ -3865,6 +3871,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             set_pascal_profile_mode(params.pascal_profile.concat_tile, value, {"on", "off"});
+         });
++    add_pascal_profile_option("--cuda-pascal-qsa-sparse", "Pascal Turbo3 indexed QSA decode: on, off",
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.qsa_sparse, value, {"on", "off"});
++        });
++    add_pascal_profile_option("--cuda-pascal-dp4a-attn", "Pascal native DP4A attention with Q8_0, Q4_0 or Q4_1 KV: on, off",
++        [](common_params & params, const std::string & value) {
++            set_pascal_profile_mode(params.pascal_profile.dp4a_attn, value, {"on", "off"});
++        });
+     add_pascal_profile_option("--mtp-prefill", "MTP prompt catch-up: default, kv-only, lean",
+         [](common_params & params, const std::string & value) {
+             set_pascal_profile_mode(params.pascal_profile.mtp_prefill, value, {"default", "kv-only", "lean"});
+diff --git a/common/common.h b/common/common.h
+index e3c80fb..218f9d5 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -483,6 +483,8 @@ struct common_params_pascal_profile {
+     std::string graphs;
+     std::string fast_copy;
+     std::string concat_tile;
++    std::string qsa_sparse;
++    std::string dp4a_attn;
+     std::string mtp_prefill;
+ };
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index bc13eb3..9393e02 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -817,7 +817,8 @@ static __global__ void flash_attn_mask_to_KV_max(
+ }
+ 
+ void ggml_cuda_flash_attn_ext_compact_mask(
+-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
++        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
++        cudaStream_t stream, bool report_overflow = false);
+ 
+ template<int D, int ncols1, int ncols2> // D == head size
+ __launch_bounds__(D, 1)
+@@ -1074,7 +1075,7 @@ template <int DV, int ncols1, int ncols2>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool sparse_fallback = false
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1205,7 +1206,8 @@ void launch_fattn(
+         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+ 
+         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
++        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists,
++                Q->ne[1], ncols1, n_kv_max, main_stream, sparse_fallback);
+     }
+ 
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+diff --git a/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
+new file mode 100644
+index 0000000..36dd72f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
+@@ -0,0 +1,375 @@
++#pragma once
++
++// Adapted from Kenneth Perry's MIT-licensed sm_61 attention patch.
++// The binary distribution includes the upstream copyright and license notice.
++#include "common.cuh"
++#include "fattn-common.cuh"
++
++template <ggml_type type>
++static constexpr __device__ int ggml_cuda_fattn_dp4a_row_bytes(const int D) {
++    if constexpr (type == GGML_TYPE_Q8_0) {
++        return (D / QK8_0) * sizeof(block_q8_0);
++    } else if constexpr (type == GGML_TYPE_Q4_0) {
++        return (D / QK4_0) * sizeof(block_q4_0);
++    } else if constexpr (type == GGML_TYPE_Q4_1) {
++        return (D / QK4_1) * sizeof(block_q4_1);
++    } else {
++        return 0;
++    }
++}
++
++template <int row_bytes, int stride_smem, int nthreads>
++static __device__ __forceinline__ void ggml_cuda_fattn_dp4a_load_rows_to_smem(
++        const char * GGML_CUDA_RESTRICT src,
++        const int64_t s_row,
++        char * GGML_CUDA_RESTRICT dst_smem,
++        const int k_sup,
++        const int tid,
++        const bool aligned8) {
++    static_assert(row_bytes % 8 == 0, "row_bytes must be a multiple of 8");
++    static_assert(stride_smem % 16 == 0, "stride_smem must be 16-byte aligned");
++
++    if (aligned8) {
++        constexpr int chunks8 = row_bytes / 8;
++        const int total8 = k_sup * chunks8;
++        for (int idx = tid; idx < total8; idx += nthreads) {
++            const int r  = idx / chunks8;
++            const int c8 = idx % chunks8;
++            ((int2 *) (dst_smem + r * stride_smem))[c8] =
++                ((const int2 *) (src + int64_t(r) * s_row))[c8];
++        }
++    } else {
++        constexpr int chunks2 = row_bytes / 2;
++        const int total2 = k_sup * chunks2;
++        for (int idx = tid; idx < total2; idx += nthreads) {
++            const int r  = idx / chunks2;
++            const int c2 = idx % chunks2;
++            ((uint16_t *) (dst_smem + r * stride_smem))[c2] =
++                ((const uint16_t *) (src + int64_t(r) * s_row))[c2];
++        }
++    }
++}
++
++template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
++__launch_bounds__(128, 2)
++static __global__ void flash_attn_ext_dp4a_sm61(
++        const char   * Q_ptr,
++        const char   * K_ptr,
++        const char   * V_ptr,
++        const char   * mask_ptr,
++        const char   * sinks_ptr,
++        const int    * KV_max_ptr,
++        float        * dst_ptr,
++        float2       * dst_meta_ptr,
++        const float scale,
++        const float max_bias,
++        const float m0,
++        const float m1,
++        const uint32_t n_head_log2,
++        const float logit_softcap,
++        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
++                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
++        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
++                            const int32_t s11,  const int32_t s12,  const int64_t s13,
++                            const int32_t s21,  const int32_t s22,  const int64_t s23,
++                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
++                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++#if defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++    GGML_UNUSED_VARS(ne00, ne03, ne10, ne13, ne31);
++    const int32_t s01 = nb01 / sizeof(float2);
++    const int32_t s02 = nb02 / sizeof(float2);
++    const int32_t s31 = nb31 / sizeof(half);
++
++    static_assert(D == 128 || D == 256, "dp4a sm_61 FA requires D in {128, 256}");
++    static_assert(ncols1 >= 1 && ncols1 <= 4, "ncols1 must satisfy tokens_per_warp == 1");
++    static_assert(ncols2 >= 1 && ncols2 <= 4, "ncols2 in {1, 2, 4}");
++    constexpr int ncols    = ncols1 * ncols2;
++    constexpr int nwarps   = 4;
++    constexpr int nthreads = nwarps * WARP_SIZE;
++    static_assert(ncols >= nwarps && ncols % nwarps == 0, "ncols must be a multiple of nwarps");
++    constexpr int cpw      = ncols / nwarps;
++    static_assert(cpw <= ncols2, "warp must map to a single query token index");
++    constexpr int nbatch_fa = WARP_SIZE; // 32
++
++    constexpr int K_row_bytes    = ggml_cuda_fattn_dp4a_row_bytes<type_K>(D);
++    constexpr int V_row_bytes    = ggml_cuda_fattn_dp4a_row_bytes<type_V>(D);
++    constexpr int K_stride_smem  = (K_row_bytes + 15) & ~15;
++    constexpr int V_stride_smem  = (V_row_bytes + 15) & ~15;
++    constexpr int KV_stride_smem = K_stride_smem > V_stride_smem ? K_stride_smem : V_stride_smem;
++
++    constexpr int q_q8_words    = D / int(sizeof(int));
++    constexpr int q_q8_blocks   = D / QK8_1;
++    constexpr int q_smem_stride = ((q_q8_words * int(sizeof(int)) + q_q8_blocks * int(sizeof(float2))) + 15) & ~15;
++    constexpr int kv_smem_bytes = nbatch_fa * KV_stride_smem;
++    static_assert(kv_smem_bytes >= nwarps * q_smem_stride, "KV_smem must cover Q workspace");
++
++    constexpr vec_dot_KQ_t vec_dot_KQ     = get_vec_dot_KQ<type_K, D, WARP_SIZE>();
++    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, 4>();
++
++    const int tid    = WARP_SIZE * threadIdx.y + threadIdx.x;
++    const int j_warp = (threadIdx.y * cpw) / ncols2;
++    __builtin_assume(tid < nthreads);
++
++    const int col_Q_0   = blockIdx.x * ncols1;
++    const int sequence  = blockIdx.z / (ne02 / ncols2);
++    const int head0     = blockIdx.z * ncols2 - sequence * ne02;
++    const int gqa_ratio = ne02 / ne12;
++
++    const auto * Q_f2 = reinterpret_cast<const float2 *>(Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head0);
++    const char   * GGML_CUDA_RESTRICT K_c  = K_ptr + int64_t(s13) * sequence + int64_t(s12) * (head0 / gqa_ratio);
++    const char   * GGML_CUDA_RESTRICT V_c  = V_ptr + int64_t(s23) * sequence + int64_t(s22) * (head0 / gqa_ratio);
++    const auto * maskh = mask_ptr ? reinterpret_cast<const half *>(mask_ptr + nb33*(sequence % ne33) + int64_t(nb32)*(head0 % ne32)) : nullptr;
++    const auto * sinks = reinterpret_cast<const float *>(sinks_ptr);
++    const int    * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
++    float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
++    float2       * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
++
++    const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
++    const bool q_valid = (ncols1 == 1) || (col_Q_0 + j_warp < int(ne01.z));
++
++    __shared__ __align__(16) char KV_smem[kv_smem_bytes];
++
++    int    Q_i32[cpw][D / (int(sizeof(int)) * WARP_SIZE)];
++    float2 Q_ds [cpw][D / (int(sizeof(int)) * WARP_SIZE)];
++    float2 VKQ  [cpw][D / (2 * WARP_SIZE)] = {};
++
++    float KQ_max[cpw];
++    float KQ_sum[cpw];
++#pragma unroll
++    for (int jc0 = 0; jc0 < cpw; ++jc0) {
++        KQ_max[jc0] = -FLT_MAX / 2.0f;
++        KQ_sum[jc0] = 0.0f;
++    }
++
++    // Quantize warp's Q columns to Q8_1 and hold directly in registers:
++    {
++        int    * tmp_q_i32 = (int    *) (KV_smem + threadIdx.y * q_smem_stride);
++        float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + q_q8_words);
++
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            const int jc = threadIdx.y * cpw + jc0;
++            const int c  = jc % ncols2;
++
++            if (!q_valid) {
++#pragma unroll
++                for (int i0 = 0; i0 < q_q8_words; i0 += WARP_SIZE) {
++                    Q_i32[jc0][i0 / WARP_SIZE] = 0;
++                    Q_ds [jc0][i0 / WARP_SIZE] = make_float2(0.0f, 0.0f);
++                }
++            } else {
++                const float * Q_f = (const float *) (Q_f2 + int64_t(c) * s02 + int64_t(col_Q_0 + j_warp) * s01);
++#pragma unroll
++                for (int i0 = 0; i0 < q_q8_words; i0 += WARP_SIZE) {
++                    quantize_q8_1_to_shared<float2, WARP_SIZE>(
++                        Q_f + i0 * int(sizeof(int)), scale, tmp_q_i32 + i0, tmp_q_ds + i0 / QI8_1);
++                }
++                __syncwarp();
++#pragma unroll
++                for (int i0 = 0; i0 < q_q8_words; i0 += WARP_SIZE) {
++                    const int i = i0 + threadIdx.x;
++                    Q_i32[jc0][i0 / WARP_SIZE] = tmp_q_i32[i];
++                    Q_ds [jc0][i0 / WARP_SIZE] = tmp_q_ds [i / QI8_1];
++                }
++                __syncwarp();
++            }
++        }
++    }
++    __syncthreads();
++
++    const int k_VKQ_max = KV_max ? KV_max[sequence * gridDim.x + blockIdx.x] : ne11;
++    const bool k_aligned8 = (((uintptr_t) K_c | (uintptr_t) s11) & 7ULL) == 0;
++    const bool v_aligned8 = (((uintptr_t) V_c | (uintptr_t) s21) & 7ULL) == 0;
++    const bool same_kv    = (type_K == type_V) && (K_c == V_c) && (s11 == s21);
++
++    const char * K_tile = K_c + int64_t(blockIdx.y) * nbatch_fa * s11;
++    const char * V_tile = V_c + int64_t(blockIdx.y) * nbatch_fa * s21;
++    const int64_t k_step_bytes = int64_t(gridDim.y) * nbatch_fa * s11;
++    const int64_t v_step_bytes = int64_t(gridDim.y) * nbatch_fa * s21;
++
++    float2 dummy_Q_reg[1];
++
++    auto process_tile = [&](const int k_VKQ_0, const int k_sup, const bool full_tile) {
++        const float mask_lane = (maskh && q_valid && (full_tile || int(threadIdx.x) < k_sup))
++            ? slope * __half2float(maskh[int64_t(col_Q_0 + j_warp) * s31 + k_VKQ_0 + threadIdx.x])
++            : 0.0f;
++
++        ggml_cuda_fattn_dp4a_load_rows_to_smem<K_row_bytes, K_stride_smem, nthreads>(
++            K_tile, s11, KV_smem, k_sup, tid, k_aligned8);
++        __syncthreads();
++
++        float kq_lane[cpw];
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            kq_lane[jc0] = -FLT_MAX / 2.0f;
++        }
++
++        if (full_tile) {
++#pragma unroll 4
++            for (int r = 0; r < nbatch_fa; ++r) {
++                const char * K_row = KV_smem + r * K_stride_smem;
++#pragma unroll
++                for (int jc0 = 0; jc0 < cpw; ++jc0) {
++                    float sum = vec_dot_KQ(K_row, dummy_Q_reg, Q_i32[jc0], Q_ds[jc0]);
++                    sum = warp_reduce_sum<WARP_SIZE>(sum);
++                    if (int(threadIdx.x) == r) {
++                        if constexpr (use_logit_softcap) {
++                            sum = logit_softcap * tanhf(sum);
++                        }
++                        kq_lane[jc0] = sum;
++                    }
++                }
++            }
++        } else {
++            for (int r = 0; r < k_sup; ++r) {
++                const char * K_row = KV_smem + r * K_stride_smem;
++#pragma unroll
++                for (int jc0 = 0; jc0 < cpw; ++jc0) {
++                    float sum = vec_dot_KQ(K_row, dummy_Q_reg, Q_i32[jc0], Q_ds[jc0]);
++                    sum = warp_reduce_sum<WARP_SIZE>(sum);
++                    if (int(threadIdx.x) == r) {
++                        if constexpr (use_logit_softcap) {
++                            sum = logit_softcap * tanhf(sum);
++                        }
++                        kq_lane[jc0] = sum;
++                    }
++                }
++            }
++        }
++
++        float p_lane[cpw];
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            float kq_max_new = KQ_max[jc0];
++            if (full_tile || int(threadIdx.x) < k_sup) {
++                kq_lane[jc0] += mask_lane;
++                kq_max_new = fmaxf(kq_max_new, kq_lane[jc0] + FATTN_KQ_MAX_OFFSET);
++            }
++            kq_max_new = warp_reduce_max<WARP_SIZE>(kq_max_new);
++
++            const float kq_max_scale = expf(KQ_max[jc0] - kq_max_new);
++            KQ_max[jc0] = kq_max_new;
++
++            const float p_val = (full_tile || int(threadIdx.x) < k_sup) ? expf(kq_lane[jc0] - KQ_max[jc0]) : 0.0f;
++            p_lane[jc0] = p_val;
++            KQ_sum[jc0] = KQ_sum[jc0] * kq_max_scale + warp_reduce_sum<WARP_SIZE>(p_val);
++
++#pragma unroll
++            for (int i = 0; i < D / 64; ++i) {
++                VKQ[jc0][i].x *= kq_max_scale;
++                VKQ[jc0][i].y *= kq_max_scale;
++            }
++        }
++
++        if (!same_kv) {
++            __syncthreads();
++            ggml_cuda_fattn_dp4a_load_rows_to_smem<V_row_bytes, V_stride_smem, nthreads>(
++                V_tile, s21, KV_smem, k_sup, tid, v_aligned8);
++            __syncthreads();
++        }
++
++        auto accum_v_row = [&](const int r) {
++            const char * V_row = KV_smem + r * V_stride_smem;
++#pragma unroll
++            for (int i_VKQ_0 = 0; i_VKQ_0 < D / 2; i_VKQ_0 += 2 * WARP_SIZE) {
++                float2 tmp_v[2];
++                dequantize_V(V_row, tmp_v, 2 * i_VKQ_0 + int(threadIdx.x) * 4);
++#pragma unroll
++                for (int jc0 = 0; jc0 < cpw; ++jc0) {
++                    const float p = ggml_cuda_shfl(p_lane[jc0], r, WARP_SIZE);
++                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 0].x += tmp_v[0].x * p;
++                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 0].y += tmp_v[0].y * p;
++                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 1].x += tmp_v[1].x * p;
++                    VKQ[jc0][i_VKQ_0 / WARP_SIZE + 1].y += tmp_v[1].y * p;
++                }
++            }
++        };
++
++        if (full_tile) {
++#pragma unroll 4
++            for (int r = 0; r < nbatch_fa; ++r) {
++                accum_v_row(r);
++            }
++        } else {
++            for (int r = 0; r < k_sup; ++r) {
++                accum_v_row(r);
++            }
++        }
++        __syncthreads();
++    };
++
++    for (int k_VKQ_0 = blockIdx.y * nbatch_fa; k_VKQ_0 < k_VKQ_max;
++            k_VKQ_0 += gridDim.y * nbatch_fa, K_tile += k_step_bytes, V_tile += v_step_bytes) {
++        const int rem = k_VKQ_max - k_VKQ_0;
++        if (rem >= nbatch_fa) {
++            process_tile(k_VKQ_0, nbatch_fa, true);
++        } else {
++            process_tile(k_VKQ_0, rem, false);
++        }
++    }
++
++    if (sinks && blockIdx.y == 0) {
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            const int jc   = threadIdx.y * cpw + jc0;
++            const int c    = jc % ncols2;
++            const float sink = sinks[head0 + c];
++
++            const float kq_max_new   = fmaxf(KQ_max[jc0], sink);
++            const float kq_max_scale = expf(KQ_max[jc0] - kq_max_new);
++            KQ_max[jc0] = kq_max_new;
++            KQ_sum[jc0] = KQ_sum[jc0] * kq_max_scale + expf(sink - KQ_max[jc0]);
++
++#pragma unroll
++            for (int i = 0; i < D / 64; ++i) {
++                VKQ[jc0][i].x *= kq_max_scale;
++                VKQ[jc0][i].y *= kq_max_scale;
++            }
++        }
++    }
++
++    if (!q_valid) {
++        return;
++    }
++
++#pragma unroll
++    for (int jc0 = 0; jc0 < cpw; ++jc0) {
++        const int jc = threadIdx.y * cpw + jc0;
++        const int c  = jc % ncols2;
++
++        const float rowsum = gridDim.y == 1 ? KQ_sum[jc0] : 1.0f;
++        const int64_t j_dst_unrolled = ((int64_t(sequence) * int64_t(ne01.z) + col_Q_0 + j_warp) * ne02 + head0 + c) * gridDim.y + blockIdx.y;
++
++#pragma unroll
++        for (int i_VKQ_0 = 0; i_VKQ_0 < D / 2; i_VKQ_0 += 2 * WARP_SIZE) {
++            const float2 v0 = VKQ[jc0][i_VKQ_0 / WARP_SIZE + 0];
++            const float2 v1 = VKQ[jc0][i_VKQ_0 / WARP_SIZE + 1];
++            const float normalize = rowsum > 0.0f ? 1.0f / rowsum : 0.0f;
++            const float4 out4 = make_float4(v0.x*normalize, v0.y*normalize, v1.x*normalize, v1.y*normalize);
++            *((float4 *) (&dst[j_dst_unrolled * D + 2 * i_VKQ_0 + int(threadIdx.x) * 4])) = out4;
++        }
++
++        if (gridDim.y != 1 && threadIdx.x == 0) {
++            dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
++        max_bias, m0, m1, n_head_log2, logit_softcap,
++        ne00, ne01, ne02, ne03,
++              nb01, nb02, nb03,
++        ne10, ne11, ne12, ne13,
++              s11,  s12,  s13,
++              s21,  s22,  s23,
++              ne31, ne32, ne33,
++              nb31, nb32, nb33);
++    NO_DEVICE_CODE;
++#endif // defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++}
++
++template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V>
++static void ggml_cuda_flash_attn_ext_dp4a_sm61_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int nwarps = 4;
++    fattn_kernel_t fattn_kernel = flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false>;
++    launch_fattn<D, ncols1, ncols2>(ctx, dst, fattn_kernel, nwarps, 0, WARP_SIZE, false, false, false, false);
++}
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 0aabd31..df04dde 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,6 +1,7 @@
+ #include "common.cuh"
+ #include "turbo3-pascal.cuh"
+ #include "fattn-common.cuh"
++#include "fattn-dp4a-sm61.cuh"
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+@@ -12,7 +13,7 @@ template <int ncols1, bool oob>
+ __launch_bounds__(256, 1)
+ static __global__ void flash_attn_mask_to_sparse_indices(
+         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
+-        const int n_kv_max, const int64_t s31, const int64_t s33) {
++        const int n_kv_max, const int64_t s31, const int64_t s33, const bool report_overflow) {
+     ggml_cuda_pdl_sync();
+ 
+     constexpr int values_per_lane = 8;
+@@ -95,7 +96,8 @@ static __global__ void flash_attn_mask_to_sparse_indices(
+         indices[i] = -1;
+     }
+     if (tid == 0) {
+-        counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
++        // A consumer that supports fallback can scan the original mask if its list was too small.
++        counts_ptr[int64_t(sequence)*gridDim.x + group] = report_overflow && row_count > n_kv_max ? -1 : count;
+     }
+     __syncthreads();
+ 
+@@ -105,9 +107,10 @@ static __global__ void flash_attn_mask_to_sparse_indices(
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
+ void ggml_cuda_flash_attn_ext_compact_mask(
+-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
++        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
++        cudaStream_t stream, bool report_overflow) {
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
++    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream, report_overflow);
+     GGML_ABORT("sparse flash attention is only supported on NVIDIA CUDA");
+ #else
+     const int64_t s31 = mask->nb[1] / sizeof(half);
+@@ -121,7 +124,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
+                                              flash_attn_mask_to_sparse_indices<8, false>;
+     ggml_cuda_kernel_launch(kernel, launch_params,
+-        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
++        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33, report_overflow);
+     CUDA_CHECK(cudaGetLastError());
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ }
+@@ -946,12 +949,88 @@ static void ggml_cuda_flash_attn_ext_pad72(ggml_backend_cuda_context & ctx, ggml
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++template<int D, ggml_type Type>
++static void ggml_cuda_dispatch_dp4a(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int ratio) {
++    const auto n_queries = dst->src[0]->ne[1];
++    if (ratio % 4 == 0) {
++        switch (n_queries) {
++            case 1: ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 1, 4, Type, Type>(ctx, dst); break;
++            case 2: ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 4, Type, Type>(ctx, dst); break;
++            default: ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 4, Type, Type>(ctx, dst); break;
++        }
++    } else if (n_queries <= 2) {
++        ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 2, Type, Type>(ctx, dst);
++    } else {
++        ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 2, Type, Type>(ctx, dst);
++    }
++}
++
++template<int D>
++static void ggml_cuda_dispatch_dp4a_type(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int ratio) {
++    switch (dst->src[1]->type) {
++        case GGML_TYPE_Q8_0: ggml_cuda_dispatch_dp4a<D, GGML_TYPE_Q8_0>(ctx, dst, ratio); break;
++        case GGML_TYPE_Q4_0: ggml_cuda_dispatch_dp4a<D, GGML_TYPE_Q4_0>(ctx, dst, ratio); break;
++        case GGML_TYPE_Q4_1: ggml_cuda_dispatch_dp4a<D, GGML_TYPE_Q4_1>(ctx, dst, ratio); break;
++        default: GGML_ABORT("unsupported Pascal DP4A cache type");
++    }
++}
++
++static bool ggml_cuda_try_dp4a_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    static const bool enabled = [] {
++        const char * value = getenv("GGML_CUDA_PASCAL_DP4A_ATTN");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_DP4A) {
++        return false;
++    }
++
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
++            mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] || k->ne[1] == 0 || k->ne[1] % FATTN_KQ_STRIDE ||
++            q->ne[1] < 1 || q->ne[1] > 8 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
++            (q->ne[0] != 128 && q->ne[0] != 256) || q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] ||
++            k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[2] == 0 || q->ne[2] % (2*k->ne[2]) ||
++            k->type != v->type || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q4_1) ||
++            q->type != GGML_TYPE_F32 || q->nb[1] % sizeof(float2) || q->nb[2] % sizeof(float2) ||
++            uintptr_t(q->data) % alignof(float2) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++
++    float max_bias, softcap;
++    memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
++    memcpy(&softcap, dst->op_params + 2, sizeof(softcap));
++    if (max_bias != 0.0f || softcap != 0.0f) {
++        return false;
++    }
++
++    static std::once_flag reported;
++    std::call_once(reported, [] { GGML_LOG_INFO("CUDA Pascal DP4A quantized attention active\n"); });
++    const int ratio = q->ne[2] / k->ne[2];
++    if (q->ne[0] == 128) {
++        ggml_cuda_dispatch_dp4a_type<128>(ctx, dst, ratio);
++    } else {
++        ggml_cuda_dispatch_dp4a_type<256>(ctx, dst, ratio);
++    }
++    return true;
++#else
++    GGML_UNUSED_VARS(ctx, dst);
++    return false;
++#endif
++}
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+     if (dst->src[1]->type == GGML_TYPE_TURBO3_0 || dst->src[2]->type == GGML_TYPE_TURBO3_0) {
+         ggml_cuda_turbo3_attention(ctx, dst);
+         return;
+     }
++    if (ggml_cuda_try_dp4a_attention(ctx, dst)) {
++        return;
++    }
+     const int device = ggml_cuda_get_device();
+     if (ggml_cuda_fattn_pad72_applies(device, ggml_cuda_info().devices[device].cc, dst)) {
+         ggml_cuda_flash_attn_ext_pad72(ctx, dst);
+diff --git a/ggml/src/ggml-cuda/turbo3-pascal.cu b/ggml/src/ggml-cuda/turbo3-pascal.cu
+index f29ef9f..433e79c 100644
+--- a/ggml/src/ggml-cuda/turbo3-pascal.cu
++++ b/ggml/src/ggml-cuda/turbo3-pascal.cu
+@@ -126,7 +126,7 @@ static __device__ __forceinline__ float turbo3_decode_coefficient(const char * r
+     return d_turbo_centroids_3bit_fattn[code] * __half2float(block.norm);
+ }
+ 
+-template<int D, int G, int Warps, bool Softcap>
++template<int D, int G, int Warps, bool Softcap, bool Sparse>
+ __launch_bounds__(32*Warps, 2)
+ static __global__ void flash_attn_turbo3_register(
+         const char * Q_ptr, const char * K_ptr, const char * V_ptr,
+@@ -141,7 +141,7 @@ static __global__ void flash_attn_turbo3_register(
+         const int32_t nb21, const int32_t nb22, const int64_t nb23,
+         const int32_t ne31, const int32_t ne32, const int32_t ne33,
+         const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+-    GGML_UNUSED_VARS(KV_max_ptr,max_bias,m0,m1,n_head_log2,ne00,ne03,ne10,ne13,ne31,ne32,ne33,nb32);
++    GGML_UNUSED_VARS(max_bias,m0,m1,n_head_log2,ne00,ne03,ne10,ne13,ne31,ne32,ne33,nb32);
+     const int lane = threadIdx.x, warp = threadIdx.y, column = blockIdx.x;
+     constexpr int J = D/32;
+     const int groups = ne02/G, seq = blockIdx.z/groups, head0 = (blockIdx.z%groups)*G;
+@@ -159,7 +159,21 @@ static __global__ void flash_attn_turbo3_register(
+ #pragma unroll
+         for (int j = 0; j < J; ++j) query[h][j] = qp[lane+32*j];
+     }
+-    for (int pos = blockIdx.y*Warps+warp; pos < ne11; pos += gridDim.y*Warps) {
++    const int * indices = nullptr;
++    int rows = ne11;
++    if constexpr (Sparse) {
++        const int64_t n_lists = int64_t(gridDim.x)*ne33;
++        const int64_t list = int64_t(seq)*gridDim.x + column;
++        rows = KV_max_ptr[int64_t(ne11)*n_lists + list];
++        if (rows < 0) {
++            // Sparse dispatch requires a contiguous mask row. Recover the full KV length on overflow.
++            rows = nb31 / int(sizeof(half));
++        } else {
++            indices = KV_max_ptr + list*ne11;
++        }
++    }
++    for (int row = blockIdx.y*Warps+warp; row < rows; row += gridDim.y*Warps) {
++        const int pos = indices ? indices[row] : row;
+         const float mask_value = __half2float(mask[pos]);
+         if (mask_value == -INFINITY) continue;
+         float key[J], value[J];
+@@ -255,21 +269,21 @@ static ggml_tensor turbo3_contiguous_view(const ggml_tensor * src, ggml_type typ
+     return result;
+ }
+ 
+-template <int D, int G>
++template <int D, int G, bool Sparse>
+ static void turbo3_launch_register(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool softcap) {
+-    fattn_kernel_t kernel = softcap ? flash_attn_turbo3_register<D, G, 4, true> :
+-                                     flash_attn_turbo3_register<D, G, 4, false>;
+-    launch_fattn<D, 1, G>(ctx, dst, kernel, 4, 0, 32, false, false, false, false, 32);
++    fattn_kernel_t kernel = softcap ? flash_attn_turbo3_register<D, G, 4, true, Sparse> :
++                                     flash_attn_turbo3_register<D, G, 4, false, Sparse>;
++    launch_fattn<D, 1, G>(ctx, dst, kernel, 4, 0, 32, false, false, false, Sparse, 32, false, Sparse);
+ }
+ 
+-template <int D>
++template <int D, bool Sparse>
+ static void turbo3_launch_group(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int ratio, bool softcap) {
+     if (ratio % 3 == 0) {
+-        turbo3_launch_register<D, 3>(ctx, dst, softcap);
++        turbo3_launch_register<D, 3, Sparse>(ctx, dst, softcap);
+     } else if (ratio % 2 == 0) {
+-        turbo3_launch_register<D, 2>(ctx, dst, softcap);
++        turbo3_launch_register<D, 2, Sparse>(ctx, dst, softcap);
+     } else {
+-        turbo3_launch_register<D, 1>(ctx, dst, softcap);
++        turbo3_launch_register<D, 1, Sparse>(ctx, dst, softcap);
+     }
+ }
+ 
+@@ -305,11 +319,27 @@ void ggml_cuda_turbo3_attention(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     memcpy(&bias, dst->op_params + 1, sizeof(bias));
+     memcpy(&softcap, dst->op_params + 2, sizeof(softcap));
+     if (q->ne[1] <= 4 && bias == 0.0f) {
++        static const bool sparse_enabled = [] {
++            const char * value = getenv("GGML_CUDA_PASCAL_QSA_SPARSE");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        const auto * mask = dst->src[3];
++        const int32_t n_sel = ggml_get_op_params_i32(dst, 4);
++        const bool sparse = sparse_enabled && n_sel > 0 && k->ne[1] >= 2*int64_t(n_sel) &&
++                mask->ne[0] == k->ne[1] && mask->nb[1] == size_t(mask->ne[0])*sizeof(half);
+         const int ratio = q->ne[2]/k->ne[2];
+-        if (q->ne[0] == 128) {
+-            turbo3_launch_group<128>(ctx, &node, ratio, softcap != 0.0f);
++        if (sparse) {
++            static std::once_flag reported;
++            std::call_once(reported, [] { GGML_LOG_INFO("CUDA Pascal Turbo3 QSA: compact decode active\n"); });
++            if (q->ne[0] == 128) {
++                turbo3_launch_group<128, true>(ctx, &node, ratio, softcap != 0.0f);
++            } else {
++                turbo3_launch_group<256, true>(ctx, &node, ratio, softcap != 0.0f);
++            }
++        } else if (q->ne[0] == 128) {
++            turbo3_launch_group<128, false>(ctx, &node, ratio, softcap != 0.0f);
+         } else {
+-            turbo3_launch_group<256>(ctx, &node, ratio, softcap != 0.0f);
++            turbo3_launch_group<256, false>(ctx, &node, ratio, softcap != 0.0f);
+         }
+     } else {
+         // For larger prefill batches, reuse PrismML's F16 Flash Attention.

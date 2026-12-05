@@ -30,6 +30,7 @@ on:
       - patches/prism-moe-ssd.patch
       - patches/prism-moe-prefill-pipeline.patch
       - patches/prism-prefill-adaptive-pack.patch
+      - patches/prism-pascal-attention.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -86,7 +87,7 @@ jobs:
           git -C source apply $experimentalPatch
           $extra = @('prism-ptq1-2col-bare', 'prism-router-resource', 'prism-vision-on-demand', 'prism-arg-callbacks', 'prism-mtp-media-tail')
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
-            $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd', 'prism-moe-prefill-pipeline', 'prism-prefill-adaptive-pack'
+            $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd', 'prism-moe-prefill-pipeline', 'prism-prefill-adaptive-pack', 'prism-pascal-attention'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -128,7 +129,7 @@ jobs:
           if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4" (
             cmake --build build --target src/CMakeFiles/llama.dir/llama-moe-cache.cpp.obj src/CMakeFiles/llama.dir/llama-model-loader.cpp.obj src/CMakeFiles/llama.dir/llama-context.cpp.obj src/CMakeFiles/llama.dir/llama-memory-hybrid.cpp.obj src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.obj --parallel 3 > build-qwen4.log 2>&1 || (type build-qwen4.log & exit /b 1)
           )
-          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/ggml-cuda.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/mmvq.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj --parallel 2 > build-cuda.log 2>&1 || (type build-cuda.log & exit /b 1)
+          cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/ggml-cuda.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/mmvq.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/fattn.cu.obj --parallel 2 > build-cuda.log 2>&1 || (type build-cuda.log & exit /b 1)
           cmake --build build --target llama-server llama-bench --parallel 4 > build-server.log 2>&1 || (type build-server.log & exit /b 1)
 
       - name: Save compiler diagnostics for failed builds
@@ -167,8 +168,8 @@ jobs:
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $options = '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--spec-draft-skip-media', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib'
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
-            Copy-Item scripts/pack-moe-experts.py -Destination dist
-            $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib', '--moe-prefill-pipeline', '--moe-io-profile', '--spec-mtp-adaptive', '--ple-prefetch-ahead-mib', '--moe-expert-pack'
+            Copy-Item scripts/pack-moe-experts.py, licenses/sm61-community-MIT.txt -Destination dist
+            $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib', '--moe-prefill-pipeline', '--moe-io-profile', '--spec-mtp-adaptive', '--ple-prefetch-ahead-mib', '--moe-expert-pack', '--cuda-pascal-qsa-sparse', '--cuda-pascal-dp4a-attn'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
