@@ -44,13 +44,27 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --version
           nvcc --version
+          foreach ($file in 'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll','cuobjdump.exe') {
+            Get-Item -LiteralPath (Join-Path $env:CUDA_PATH "bin\$file") | Select-Object Name, Length
+          }
           $cudaFlags = '-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler'
           $cmakeArgs = @('-DGGML_NATIVE=OFF', $cudaFlags)
-          ./scripts/windows/build.ps1 -Backend cuda -Profile server -Architecture x64 -CudaArch 61-real -BuildDir "${{ github.workspace }}\nemo\build\pascal" -CMakeArgs $cmakeArgs
+          ./scripts/windows/build.ps1 -Backend cuda -Profile asr -Http -Architecture x64 -CudaArch 61-real -BuildDir "${{ github.workspace }}\nemo\build\pascal" -CMakeArgs $cmakeArgs
 
       - name: Package the engine and runtime libraries
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $packager = (Resolve-Path 'scripts/windows/package-release.ps1').Path
+          $script = [IO.File]::ReadAllText($packager)
+          $anchor = '    $bundled = @{}'
+          if (!$script.Contains($anchor)) { throw 'Upstream packaging dependency check changed.' }
+          $includeCudaRuntime = @'
+              if ($Backend -eq 'cuda' -and $Architecture -eq 'x64') {
+                  $cudart = Join-Path $env:CUDA_PATH 'bin\cudart64_12.dll'
+                  Copy-Item -LiteralPath $cudart -Destination $bin
+              }
+          '@
+          [IO.File]::WriteAllText($packager, $script.Replace($anchor, "$includeCudaRuntime`n$anchor"))
           ./scripts/windows/package-release.ps1 -BuildDir build/pascal -Architecture x64 -Backend cuda -Version 0.3.1-pascal -OutputDir release-artifacts
           $archive = Get-Item release-artifacts/*.zip
           $bundle = Join-Path $env:RUNNER_TEMP 'nemo-check'
@@ -59,7 +73,7 @@ jobs:
           $architectures = & (Join-Path $env:CUDA_PATH 'bin\cuobjdump.exe') --list-elf $backend.FullName
           $architectures | Set-Content release-artifacts/cuda-architectures.txt
           if (($architectures -join "`n") -notmatch 'sm_61') { throw 'No native sm_61 device code in the archive.' }
-          Get-Item "$bundle\*\bin\nemo-speech.exe", "$bundle\*\bin\cublas64_12.dll" | Select-Object Name, Length
+          Get-Item "$bundle\*\bin\nemo-speech.exe", "$bundle\*\bin\cublas64_12.dll", "$bundle\*\bin\cudart64_12.dll" | Select-Object Name, Length
 
       - name: Upload Windows Pascal package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -67,3 +81,13 @@ jobs:
           name: nemo-speech-windows-x64-cuda12-sm61
           path: nemo/release-artifacts/*
           if-no-files-found: error
+
+      - name: Save compiled files if packaging fails
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: nemo-speech-pascal-recovery
+          path: |
+            nemo/build/pascal/bin/**
+            nemo/release-artifacts/*
+          if-no-files-found: warn
