@@ -97,3 +97,20 @@ A separate test changed only the table in shard 2. A hardlink reused the origina
 | Original IQ4_NL | 11.52 GB | 114.40 tok/s | 345.22 tok/s | 21.32 tok/s | 84.82 s | 17.98 GB |
 
 Both runs used package `9d744e7a` with the 32K control settings above. They generated 256 tokens per request. Both returned the three requested literals on the first prompt. On the second prompt, the Q2_0 text included the requested time and circuit but omitted the exact quoted message. IQ4_NL included all three. At the final memory snapshot, available physical RAM was 509 MiB with Q2_0 and 227 MiB with IQ4_NL. These are point-in-time Windows counters. A separate run forcing only the PLE convolution weight onto CUDA measured 354.75 tok/s prefill and 17.57 tok/s decode on the second prompt.
+
+## Pascal attention paths and VAL APEX comparison
+
+[Actions run 47556953771](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47556953771) produced package `a5c48101` with CUDA 12.4.1 and native `sm_61` code. Blueworker used the C: NVMe and the 32K settings in the previous section. Each process evaluated 4,984 prompt tokens followed by 25,029 with prompt caching disabled. Each response generated 256 tokens. The Windows file cache was left in its normal state.
+
+| KV and kernel | First prefill, tok/s | First decode, tok/s | First total, s | Second prefill, tok/s | Second decode, tok/s | Second total, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Turbo3 control | 111.71 | 20.96 | 56.81 | 294.60 | 21.79 | 99.69 |
+| Turbo3 and compact QSA | 106.70 | 18.82 | 60.28 | 275.73 | 23.56 | 103.26 |
+| Q8_0 control | 112.66 | 18.77 | 57.85 | 308.86 | 21.29 | 94.53 |
+| Q8_0 and native DP4A | 94.55 | 18.88 | 66.25 | 303.40 | 21.74 | 95.54 |
+
+The Turbo3 QSA log confirmed that compact decode was active. Its 8.1% higher decode rate on the long prompt came with a longer total time. The short response decoded more slowly. DP4A was also confirmed active. It improved long-prompt decode by 2.1%, with a nearly unchanged total. Both patched profiles returned all three requested literals on both prompts. The Turbo3 control omitted one literal on the long prompt, and the Q8_0 control omitted one on the short prompt. This small, non-repeated comparison does not establish a quality difference. Both attention options remain opt-in. The total CUDA KV buffers recorded in the logs were 225 MiB with Turbo3 and 425 MiB with Q8_0, including the 85 MiB index buffer.
+
+[VAL APEX NanoPlus V3 Abliterated](https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-Abliterated-GGUF) used the same Turbo3 settings with package `9d744e7a`. Both GGUF shard digests were verified. The two files total 23,761,063,328 bytes. It measured 99.90 tok/s prefill and 15.76 tok/s decode for 4,984 input tokens, then 264.65 and 13.62 tok/s for 25,029. The short response contained two of the three requested literals and the long response contained all three. This comparison varies the weights and quantization together.
+
+The Unsloth historical baseline remains in the previous section. The two sets of runs saw different system and file-cache conditions, so use the paired rows for the attention change.
