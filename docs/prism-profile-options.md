@@ -36,6 +36,23 @@ Use the keys with a `--` prefix on the command line. The selected model process 
 - Use `mmproj-offload = false` in a profile, `--no-mmproj-offload` on the server, or `-VisionOnCpu` on the launcher to keep the multimodal projector on the CPU. Vision input remains available. Image encoding then uses CPU time, and the text model still uses its chosen GPU placement.
 
 Compare each experiment separately against its own control. For the MTP tail, include a longer prompt, a completely cached repeat, an edit to a middle turn, and an image request to confirm the full-ingest fallback. Compare greedy token IDs and draft acceptance as well as timings.
+
+## Qwen4 and routed experts
+
+The Qwen4 build reads the original GGUF shards. Keep the primary and PLE shards next to each other on NVMe. The model uses the upstream Qwen4 tokenizer, chat template and PLE convolution. The GPU expert cache uses the upstream frequency-aware replacement policy.
+
+The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache. The `qwen4-24k-ssd` preset enables all three experimental options below. Each option can be tested independently.
+
+| INI key | Behavior |
+| --- | --- |
+| `moe-ssd` | Maps the routed expert weights on CPU and excludes their ranges from the initial read-ahead. Use `load-mode = mmap`. The PLE table still follows `lazy-mode`. |
+| `moe-prefetch-mib` | Batches the mapped ranges for selected cache misses into one read-ahead hint before an upload. The cap applies to each scheduler copy. Zero disables it. |
+| `moe-stage-mib` | Adds a bounded page-locked host buffer per GPU for small expert-cache fills. The next GPU synchronization releases the buffer for reuse. Uploads outside the buffer budget follow the normal copy path. Zero disables it. |
+| `moe-cache-mib` | Controls the device budget for resident experts. The log reports slot capacity per group. |
+
+The streaming option uses the file mapping and the Windows page cache. It leaves expert selections and weight bytes intact. The optional staging buffer comes from the same host-buffer backend used for other GPU transfers.
+
+Compare first-token latency on a fresh process, prefill on a longer document, decode and the remaining system RAM. This distinguishes the cost of initial disk reads from a warmed expert cache. For a separate KV experiment, try matching `turbo3` K/V on a single fully offloaded CUDA target and compare the QSA path against the q8 control. Test the vision path with the matching Qwen4 projector and `mmproj-gpu-on-demand = true`. The example text profiles load without a projector.
 # Workstation resource controls
 
 In router mode, `--pause-on-process game.exe,game2.exe` unloads model workers while any listed Windows process is running. Names match executable basenames. Admission resumes when the list is clear. During a pause the model API and its health endpoint return HTTP 503 with `Retry-After`. A request already in progress may end when its model unloads.
