@@ -41,7 +41,7 @@ Compare each experiment separately against its own control. For the MTP tail, in
 
 The Qwen4 build reads the original GGUF shards. Keep the primary and PLE shards next to each other on NVMe. The model uses the upstream Qwen4 tokenizer, chat template and PLE convolution. The GPU expert cache uses the upstream frequency-aware replacement policy.
 
-The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache. The `qwen4-24k-ssd` preset enables all three experimental options below. Each option can be tested independently.
+The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache and a 2,048-token microbatch. The `qwen4-24k-ssd` preset also maps expert weights on demand and uses the Pascal GDN and decode graph settings. Enable prefetch and staging independently when comparing experimental configurations.
 
 | INI key | Behavior |
 | --- | --- |
@@ -52,7 +52,7 @@ The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache.
 
 The streaming option uses the file mapping and the Windows page cache. It leaves expert selections and weight bytes intact. The optional staging buffer comes from the same host-buffer backend used for other GPU transfers.
 
-Compare first-token latency on a fresh process, prefill on a longer document, decode and the remaining system RAM. This distinguishes the cost of initial disk reads from a warmed expert cache. For a separate KV experiment, try matching `turbo3` K/V on a single fully offloaded CUDA target and compare the QSA path against the q8 control. Test the vision path with the matching Qwen4 projector and `mmproj-gpu-on-demand = true`. The example text profiles load without a projector.
+Compare first-token latency on a fresh process, prefill on a longer document, decode and the remaining system RAM. This distinguishes the cost of initial disk reads from a warmed expert cache. For a separate KV experiment, set matching `turbo3` K/V types on a single fully offloaded CUDA target. The QSA index keys stay in `q8_0` so they support reading and updating individual slots. Test the vision path with the matching Qwen4 projector and `mmproj-gpu-on-demand = true`. The example text profiles load without a projector.
 # Workstation resource controls
 
 In router mode, `--pause-on-process game.exe,game2.exe` unloads model workers while any listed Windows process is running. Names match executable basenames. Admission resumes when the list is clear. During a pause the model API and its health endpoint return HTTP 503 with `Retry-After`. A request already in progress may end when its model unloads.

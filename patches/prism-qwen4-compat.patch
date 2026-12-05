@@ -405,6 +405,27 @@ index 0000000..88f39cd
 +        {{- '</think>' -}}
 +    {%- endif -%}
 +{%- endif -%}
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 8113f5c..39764de 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -65,10 +65,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+ 
+-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
++        // QSA pools read and update subranges of these packed rows with GET_ROWS
++        // and SET_ROWS. Turbo3 is an attention format with 128-value rotations.
++        const ggml_type idx_type_k = type_k == GGML_TYPE_TURBO3_0 ? GGML_TYPE_Q8_0 : type_k;
++        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, K = %s\n",
++                __func__, kv_size, ggml_type_name(idx_type_k));
+ 
+         return new llama_kv_cache(
+-            model, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, hparams_idx, idx_type_k, type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_pad, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
 index 65b5697..4322060 100644
 --- a/src/llama-vocab.cpp
