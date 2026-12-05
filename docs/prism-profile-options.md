@@ -49,6 +49,8 @@ The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache 
 | `moe-prefetch-mib` | Batches the mapped ranges for selected cache misses into one read-ahead hint before an upload. The cap applies to each scheduler copy. Zero disables it. |
 | `moe-stage-mib` | Adds a bounded page-locked host buffer per GPU for small expert-cache fills. The next GPU synchronization releases the buffer for reuse. Uploads outside the buffer budget follow the normal copy path. Zero disables it. |
 | `moe-cache-mib` | Controls the device budget for resident experts. The log reports slot capacity per group. |
+| `moe-prefill-pipeline` | Queue resident device copies before handling the host misses for that expert tensor. This lets any pending copies overlap the read-ahead hint and host staging. With `moe-stage-mib`, the prefill path may stage complete expert rows within the same pinned budget as decode. |
+| `moe-io-profile` | Emit cumulative `moe_io` counters for routing waits, hits, transferred bytes, pinned bytes and hinted ranges. Use `--verbosity 5` when collecting diagnostics. Hinted bytes count requests to the OS, while route wait includes outstanding GPU work before selected IDs become available. |
 
 The streaming option uses the file mapping and the Windows page cache. It leaves expert selections and weight bytes intact. The optional staging buffer comes from the same host-buffer backend used for other GPU transfers.
 

@@ -28,6 +28,7 @@ on:
       - patches/prism-qwen4-compat.patch
       - patches/prism-moe-frequency.patch
       - patches/prism-moe-ssd.patch
+      - patches/prism-moe-prefill-pipeline.patch
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
       - scripts/models.example.ini
@@ -83,7 +84,7 @@ jobs:
           git -C source apply $experimentalPatch
           $extra = @('prism-ptq1-2col-bare', 'prism-router-resource', 'prism-vision-on-demand', 'prism-arg-callbacks', 'prism-mtp-media-tail')
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
-            $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd'
+            $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd', 'prism-moe-prefill-pipeline'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -123,7 +124,7 @@ jobs:
           cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_ROOT%\bin\nvcc.exe" -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF || exit /b 1
           cmake --build build --target common/CMakeFiles/llama-common.dir/arg.cpp.obj common/CMakeFiles/llama-common.dir/speculative.cpp.obj tools/server/CMakeFiles/server-context.dir/server-context.cpp.obj tools/server/CMakeFiles/llama-server-impl.dir/server.cpp.obj tools/server/CMakeFiles/llama-server-impl.dir/server-models.cpp.obj --parallel 3 > build-preflight.log 2>&1 || (type build-preflight.log & exit /b 1)
           if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4" (
-            cmake --build build --target src/CMakeFiles/llama.dir/llama-moe-cache.cpp.obj src/CMakeFiles/llama.dir/llama-model-loader.cpp.obj src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.obj --parallel 3 > build-qwen4.log 2>&1 || (type build-qwen4.log & exit /b 1)
+            cmake --build build --target src/CMakeFiles/llama.dir/llama-moe-cache.cpp.obj src/CMakeFiles/llama.dir/llama-model-loader.cpp.obj src/CMakeFiles/llama.dir/llama-context.cpp.obj src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.obj --parallel 3 > build-qwen4.log 2>&1 || (type build-qwen4.log & exit /b 1)
           )
           cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/ggml-cuda.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/mmvq.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj --parallel 2 > build-cuda.log 2>&1 || (type build-cuda.log & exit /b 1)
           cmake --build build --target llama-server llama-bench --parallel 4 > build-server.log 2>&1 || (type build-server.log & exit /b 1)
@@ -164,7 +165,7 @@ jobs:
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $options = '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--spec-draft-skip-media', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib'
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
-            $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib'
+            $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib', '--moe-prefill-pipeline', '--moe-io-profile'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
